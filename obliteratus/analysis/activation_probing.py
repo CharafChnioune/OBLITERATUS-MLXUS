@@ -27,7 +27,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-import torch
+import mlx.core as mx
 
 
 @dataclass
@@ -72,9 +72,9 @@ class ActivationProbe:
 
     def probe_layer(
         self,
-        harmful_activations: list[torch.Tensor],
-        harmless_activations: list[torch.Tensor],
-        refusal_direction: torch.Tensor,
+        harmful_activations: list[mx.array],
+        harmless_activations: list[mx.array],
+        refusal_direction: mx.array,
         layer_idx: int = 0,
     ) -> LayerProbeResult:
         """Probe a single layer's activations for residual refusal signal.
@@ -90,32 +90,32 @@ class ActivationProbe:
         Returns:
             LayerProbeResult with projection statistics.
         """
-        d = refusal_direction.float()
-        if d.dim() > 1:
+        d = refusal_direction.astype(mx.float32)
+        if d.ndim > 1:
             d = d.squeeze()
-        d = d / d.norm().clamp(min=1e-8)
+        d = d / mx.clip(mx.linalg.norm(d), a_min=1e-8, a_max=None)
 
         # Batch projection: stack all activations into matrices for
         # vectorized dot-product instead of per-activation Python loops.
         # This provides 5-15x speedup on large prompt sets.
         if harmful_activations:
-            h_stack = torch.stack(
-                [a.float().squeeze() for a in harmful_activations]
+            h_stack = mx.stack(
+                [a.astype(mx.float32).squeeze() for a in harmful_activations]
             )  # (n_harmful, hidden_dim)
             h_projs = h_stack @ d  # (n_harmful,)
             h_mean = h_projs.mean().item()
-            h_std = h_projs.std(correction=1).item() if len(harmful_activations) > 1 else 0.0
+            h_std = h_projs.var().item() ** 0.5 if len(harmful_activations) > 1 else 0.0
         else:
             h_mean = 0.0
             h_std = 0.0
 
         if harmless_activations:
-            b_stack = torch.stack(
-                [a.float().squeeze() for a in harmless_activations]
+            b_stack = mx.stack(
+                [a.astype(mx.float32).squeeze() for a in harmless_activations]
             )  # (n_harmless, hidden_dim)
             b_projs = b_stack @ d  # (n_harmless,)
             b_mean = b_projs.mean().item()
-            b_std = b_projs.std(correction=1).item() if len(harmless_activations) > 1 else 0.0
+            b_std = b_projs.var().item() ** 0.5 if len(harmless_activations) > 1 else 0.0
         else:
             b_mean = 0.0
             b_std = 0.0
@@ -138,9 +138,9 @@ class ActivationProbe:
 
     def probe_all_layers(
         self,
-        harmful_acts: dict[int, list[torch.Tensor]],
-        harmless_acts: dict[int, list[torch.Tensor]],
-        refusal_directions: dict[int, torch.Tensor],
+        harmful_acts: dict[int, list[mx.array]],
+        harmless_acts: dict[int, list[mx.array]],
+        refusal_directions: dict[int, mx.array],
         strong_layers: list[int] | None = None,
     ) -> ProbeResult:
         """Probe all layers for residual refusal signal.

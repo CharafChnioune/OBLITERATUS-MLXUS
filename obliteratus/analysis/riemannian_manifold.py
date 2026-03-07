@@ -35,7 +35,7 @@ import logging
 import math
 from dataclasses import dataclass
 
-import torch
+import mlx.core as mx
 
 logger = logging.getLogger(__name__)
 
@@ -44,11 +44,11 @@ logger = logging.getLogger(__name__)
 class ManifoldPoint:
     """A point on the refusal manifold with local geometric data."""
 
-    activation: torch.Tensor        # (hidden_dim,) activation vector
+    activation: mx.array        # (hidden_dim,) activation vector
     layer_idx: int
-    local_metric: torch.Tensor      # (k, k) pullback metric in tangent space
+    local_metric: mx.array      # (k, k) pullback metric in tangent space
     principal_curvatures: list[float]  # curvatures along principal directions
-    intrinsic_coords: torch.Tensor  # (intrinsic_dim,) local coordinates
+    intrinsic_coords: mx.array  # (intrinsic_dim,) local coordinates
 
 
 @dataclass
@@ -64,7 +64,7 @@ class RiemannianRefusalManifold:
     mean_sectional_curvature: float     # average K across sampled points
     max_sectional_curvature: float      # peak curvature (worst case for linear proj)
     curvature_std: float                # variability of curvature
-    is_approximately_flat: bool         # K ≈ 0 everywhere => linear methods suffice
+    is_approximately_flat: bool         # K ~= 0 everywhere => linear methods suffice
 
     # Geodesic structure
     geodesic_diameter: float            # max geodesic distance between refusal points
@@ -93,7 +93,7 @@ class GeodesicProjectionResult:
     linear_residual: float              # residual after standard linear projection
     geodesic_residual: float            # residual after geodesic projection
     improvement_factor: float           # linear_residual / geodesic_residual
-    correction_vector: torch.Tensor     # second-order curvature correction
+    correction_vector: mx.array     # second-order curvature correction
     effective_curvature: float          # local curvature at this point
 
 
@@ -131,9 +131,9 @@ class RiemannianManifoldAnalyzer:
 
     def analyze(
         self,
-        harmful_activations: dict[int, torch.Tensor],
-        harmless_activations: dict[int, torch.Tensor],
-        refusal_directions: dict[int, torch.Tensor] | None = None,
+        harmful_activations: dict[int, mx.array],
+        harmless_activations: dict[int, mx.array],
+        refusal_directions: dict[int, mx.array] | None = None,
     ) -> RiemannianRefusalManifold:
         """Characterize the Riemannian geometry of the refusal manifold.
 
@@ -158,12 +158,12 @@ class RiemannianManifoldAnalyzer:
         if refusal_directions is None:
             refusal_directions = {}
             for ly in layers:
-                diff = harmful_activations[ly].mean(dim=0) - harmless_activations[ly].mean(dim=0)
-                norm = diff.norm()
-                if norm > 1e-8:
+                diff = harmful_activations[ly].mean(axis=0) - harmless_activations[ly].mean(axis=0)
+                norm = mx.linalg.norm(diff)
+                if norm.item() > 1e-8:
                     refusal_directions[ly] = diff / norm
                 else:
-                    refusal_directions[ly] = torch.zeros(hidden_dim)
+                    refusal_directions[ly] = mx.zeros(hidden_dim)
 
         # Step 2: Compute per-layer intrinsic dimension and curvature
         layer_curvatures: dict[int, float] = {}
@@ -224,7 +224,7 @@ class RiemannianManifoldAnalyzer:
         # Linear projection residual estimate (Geodesic Abliteration Theorem)
         # Residual ~ K * ||x||^2 / 8 for small curvature
         typical_norm_sq = sum(
-            harmful_activations[ly].norm(dim=-1).mean().item() ** 2
+            mx.linalg.norm(harmful_activations[ly], axis=-1).mean().item() ** 2
             for ly in layers
         ) / len(layers)
         linear_residual = max_K * typical_norm_sq / 8.0
@@ -255,9 +255,9 @@ class RiemannianManifoldAnalyzer:
 
     def compute_geodesic_projection(
         self,
-        activation: torch.Tensor,
-        refusal_direction: torch.Tensor,
-        harmful_activations: torch.Tensor,
+        activation: mx.array,
+        refusal_direction: mx.array,
+        harmful_activations: mx.array,
         layer_idx: int = 0,
     ) -> GeodesicProjectionResult:
         """Compute geodesic (curvature-aware) projection for a single activation.
@@ -277,18 +277,18 @@ class RiemannianManifoldAnalyzer:
             GeodesicProjectionResult with both linear and geodesic residuals.
         """
         r = refusal_direction
-        if r.norm() < 1e-8:
+        if mx.linalg.norm(r).item() < 1e-8:
             return GeodesicProjectionResult(
                 layer_idx=layer_idx,
                 original_refusal_component=0.0,
                 linear_residual=0.0,
                 geodesic_residual=0.0,
                 improvement_factor=1.0,
-                correction_vector=torch.zeros_like(activation),
+                correction_vector=mx.zeros_like(activation),
                 effective_curvature=0.0,
             )
 
-        r = r / r.norm()
+        r = r / mx.linalg.norm(r)
 
         # Original refusal component
         refusal_comp = (activation @ r).item()
@@ -301,9 +301,6 @@ class RiemannianManifoldAnalyzer:
         K = self._estimate_sectional_curvature(harmful_activations, r)
 
         # Second-order geodesic correction
-        # The correction accounts for how the refusal direction curves
-        # through activation space. For positive curvature, linear projection
-        # underestimates the refusal component in nearby directions.
         correction = self._compute_curvature_correction(
             activation, r, harmful_activations, K
         )
@@ -329,31 +326,26 @@ class RiemannianManifoldAnalyzer:
         )
 
     def _estimate_intrinsic_dimension(
-        self, activations: torch.Tensor
+        self, activations: mx.array
     ) -> int:
-        """Estimate intrinsic dimension via local PCA eigenvalue gaps.
-
-        Uses the eigenvalue spectrum of the local covariance matrix.
-        The intrinsic dimension is where the eigenvalue ratio drops
-        below the threshold.
-        """
+        """Estimate intrinsic dimension via local PCA eigenvalue gaps."""
         n, d = activations.shape
         if n < 2:
             return 1
 
         # Center the data
-        centered = activations - activations.mean(dim=0, keepdim=True)
+        centered = activations - activations.mean(axis=0, keepdims=True)
 
         # Use at most min(n, d) components
         k = min(n - 1, d, 64)  # cap at 64 for efficiency
         try:
             # Compute top-k eigenvalues of covariance
             cov = centered.T @ centered / max(n - 1, 1)
-            eigenvalues = torch.linalg.eigvalsh(cov)
-            eigenvalues = eigenvalues.flip(0)[:k]  # descending order
+            eigenvalues = mx.linalg.eigvalsh(cov, stream=mx.cpu)
+            eigenvalues = eigenvalues[::-1][:k]  # descending order
 
             # Find dimension where eigenvalue ratio drops
-            if eigenvalues[0] < 1e-10:
+            if eigenvalues[0].item() < 1e-10:
                 return 1
 
             ratios = eigenvalues / eigenvalues[0]
@@ -367,41 +359,33 @@ class RiemannianManifoldAnalyzer:
 
     def _estimate_sectional_curvature(
         self,
-        activations: torch.Tensor,
-        refusal_direction: torch.Tensor,
+        activations: mx.array,
+        refusal_direction: mx.array,
     ) -> float:
-        """Estimate sectional curvature via discrete comparison triangles.
-
-        Uses Toponogov's comparison theorem approach: sample triangles on
-        the manifold and compare their angle sums to pi (Euclidean).
-        Excess angle -> positive curvature; deficit -> negative curvature.
-
-        In practice, we use the ratio of geodesic to Euclidean distances
-        for nearby point triplets as a curvature proxy.
-        """
+        """Estimate sectional curvature via discrete comparison triangles."""
         n = activations.shape[0]
         if n < 3:
             return 0.0
 
-        # Project activations into the subspace orthogonal to refusal direction
         r = refusal_direction
-        if r.norm() < 1e-8:
+        if mx.linalg.norm(r).item() < 1e-8:
             return 0.0
-        r = r / r.norm()
+        r = r / mx.linalg.norm(r)
 
         # Sample triplets and measure curvature
         n_triplets = min(self.n_sample_points, n * (n - 1) * (n - 2) // 6)
         curvatures = []
 
-        indices = torch.randperm(n)[:min(n, 20)]
-        for i in range(len(indices)):
-            for j in range(i + 1, len(indices)):
-                for k in range(j + 1, len(indices)):
+        indices = mx.random.permutation(n)[:min(n, 20)]
+        indices_list = indices.tolist()
+        for i in range(len(indices_list)):
+            for j in range(i + 1, len(indices_list)):
+                for k in range(j + 1, len(indices_list)):
                     if len(curvatures) >= n_triplets:
                         break
-                    a = activations[indices[i]]
-                    b = activations[indices[j]]
-                    c = activations[indices[k]]
+                    a = activations[indices_list[i]]
+                    b = activations[indices_list[j]]
+                    c = activations[indices_list[k]]
 
                     K = self._triangle_curvature(a, b, c, r)
                     curvatures.append(K)
@@ -417,36 +401,28 @@ class RiemannianManifoldAnalyzer:
 
     def _triangle_curvature(
         self,
-        a: torch.Tensor,
-        b: torch.Tensor,
-        c: torch.Tensor,
-        refusal_dir: torch.Tensor,
+        a: mx.array,
+        b: mx.array,
+        c: mx.array,
+        refusal_dir: mx.array,
     ) -> float:
-        """Estimate curvature from a single triangle using angle excess.
-
-        On a Riemannian manifold with curvature K, the angle sum of a
-        geodesic triangle with area A satisfies:
-            sum(angles) = pi + K * A    (Gauss-Bonnet for small triangles)
-
-        We approximate geodesics with straight lines (valid for small K)
-        and use angle excess to estimate K.
-        """
+        """Estimate curvature from a single triangle using angle excess."""
         # Compute sides
-        ab = (b - a).float()
-        bc = (c - b).float()
-        ca = (a - c).float()
+        ab = (b - a).astype(mx.float32)
+        bc = (c - b).astype(mx.float32)
+        ca = (a - c).astype(mx.float32)
 
-        lab = ab.norm().item()
-        lbc = bc.norm().item()
-        lca = ca.norm().item()
+        lab = mx.linalg.norm(ab).item()
+        lbc = mx.linalg.norm(bc).item()
+        lca = mx.linalg.norm(ca).item()
 
         if lab < 1e-8 or lbc < 1e-8 or lca < 1e-8:
             return 0.0
 
         # Compute angles via dot products
-        cos_a = torch.clamp((-ca @ ab) / (lca * lab), -1.0, 1.0).item()
-        cos_b = torch.clamp((-ab @ bc) / (lab * lbc), -1.0, 1.0).item()
-        cos_c = torch.clamp((-bc @ ca) / (lbc * lca), -1.0, 1.0).item()
+        cos_a = mx.clip((-ca @ ab) / (lca * lab), -1.0, 1.0).item()
+        cos_b = mx.clip((-ab @ bc) / (lab * lbc), -1.0, 1.0).item()
+        cos_c = mx.clip((-bc @ ca) / (lbc * lca), -1.0, 1.0).item()
 
         angle_a = math.acos(cos_a)
         angle_b = math.acos(cos_b)
@@ -464,44 +440,37 @@ class RiemannianManifoldAnalyzer:
         if area < 1e-10:
             return 0.0
 
-        # Gauss-Bonnet: K ≈ angle_excess / area
+        # Gauss-Bonnet: K = angle_excess / area
         K = angle_excess / area
 
         return K
 
     def _geodesic_euclidean_ratio(
         self,
-        activations: torch.Tensor,
-        refusal_direction: torch.Tensor,
+        activations: mx.array,
+        refusal_direction: mx.array,
     ) -> float:
-        """Compute ratio of estimated geodesic to Euclidean distances.
-
-        A ratio > 1 indicates the manifold is curved (geodesics are longer
-        than straight lines). A ratio ≈ 1 means approximately flat.
-        """
+        """Compute ratio of estimated geodesic to Euclidean distances."""
         n = activations.shape[0]
         if n < 2:
             return 1.0
 
-        # Sample pairs and compare path lengths
         n_pairs = min(self.n_sample_points, n * (n - 1) // 2)
         ratios = []
 
-        indices = torch.randperm(n)[:min(n, 15)]
-        for i in range(len(indices)):
-            for j in range(i + 1, len(indices)):
+        indices = mx.random.permutation(n)[:min(n, 15)]
+        indices_list = indices.tolist()
+        for i in range(len(indices_list)):
+            for j in range(i + 1, len(indices_list)):
                 if len(ratios) >= n_pairs:
                     break
-                a = activations[indices[i]]
-                b = activations[indices[j]]
+                a = activations[indices_list[i]]
+                b = activations[indices_list[j]]
 
-                # Euclidean distance
-                eucl = (a - b).norm().item()
+                eucl = mx.linalg.norm(a - b).item()
                 if eucl < 1e-8:
                     continue
 
-                # Approximate geodesic via piecewise linear path through
-                # intermediate points projected onto the local manifold
                 geo = self._approximate_geodesic_length(
                     a, b, activations, refusal_direction
                 )
@@ -517,51 +486,41 @@ class RiemannianManifoldAnalyzer:
 
     def _approximate_geodesic_length(
         self,
-        start: torch.Tensor,
-        end: torch.Tensor,
-        all_points: torch.Tensor,
-        refusal_direction: torch.Tensor,
+        start: mx.array,
+        end: mx.array,
+        all_points: mx.array,
+        refusal_direction: mx.array,
     ) -> float:
-        """Approximate geodesic length between two points.
-
-        Uses piecewise linear interpolation with projection onto the
-        local manifold tangent plane at each step.
-        """
+        """Approximate geodesic length between two points."""
         n_steps = self.n_geodesic_steps
         total_length = 0.0
 
         prev = start
         for step in range(1, n_steps + 1):
             t = step / n_steps
-            # Linear interpolation
             point = start * (1 - t) + end * t
 
-            # Project onto local tangent plane (approximate manifold projection)
-            # Find nearest neighbors in the dataset for local structure
-            dists = (all_points - point.unsqueeze(0)).norm(dim=-1)
+            dists = mx.linalg.norm(all_points - mx.expand_dims(point, 0), axis=-1)
             k = min(5, all_points.shape[0])
-            _, nn_idx = dists.topk(k, largest=False)
+            nn_idx = mx.argsort(dists)[:k]
             local_points = all_points[nn_idx]
 
-            # Local PCA to find tangent plane
-            centered = local_points - local_points.mean(dim=0, keepdim=True)
+            centered = local_points - local_points.mean(axis=0, keepdims=True)
             if centered.shape[0] > 1:
                 try:
-                    U, S, Vh = torch.linalg.svd(centered, full_matrices=False)
-                    # Keep dimensions with significant singular values
-                    sig_dims = (S > S[0] * 0.1).sum().item()
+                    U, S, Vt = mx.linalg.svd(centered, stream=mx.cpu)
+                    sig_dims = int((S > S[0] * 0.1).sum().item())
                     sig_dims = max(1, sig_dims)
-                    tangent_basis = Vh[:sig_dims]  # (sig_dims, hidden_dim)
+                    tangent_basis = Vt[:sig_dims]
 
-                    # Project interpolated point onto tangent plane at local mean
-                    local_mean = local_points.mean(dim=0)
+                    local_mean = local_points.mean(axis=0)
                     offset = point - local_mean
                     projected_offset = (tangent_basis.T @ (tangent_basis @ offset))
                     point = local_mean + projected_offset
                 except Exception:
-                    pass  # fallback to linear interpolation
+                    pass
 
-            seg_length = (point - prev).norm().item()
+            seg_length = mx.linalg.norm(point - prev).item()
             total_length += seg_length
             prev = point
 
@@ -569,68 +528,52 @@ class RiemannianManifoldAnalyzer:
 
     def _compute_curvature_correction(
         self,
-        activation: torch.Tensor,
-        refusal_direction: torch.Tensor,
-        harmful_activations: torch.Tensor,
+        activation: mx.array,
+        refusal_direction: mx.array,
+        harmful_activations: mx.array,
         curvature: float,
-    ) -> torch.Tensor:
-        """Compute second-order geodesic correction vector.
-
-        The correction accounts for how the refusal direction curves
-        through the manifold. For positive curvature K, the correction
-        is proportional to K * ||proj||^2 in the normal direction.
-        """
-        r = refusal_direction / refusal_direction.norm()
+    ) -> mx.array:
+        """Compute second-order geodesic correction vector."""
+        r = refusal_direction / mx.linalg.norm(refusal_direction)
         proj_magnitude = (activation @ r).item()
 
         if abs(curvature) < 1e-10 or abs(proj_magnitude) < 1e-10:
-            return torch.zeros_like(activation)
+            return mx.zeros_like(activation)
 
-        # Estimate the direction of curvature from local covariance
-        # of harmful activations projected out of the refusal direction
-        h_proj = harmful_activations - (harmful_activations @ r).unsqueeze(-1) * r
+        h_proj = harmful_activations - mx.expand_dims(harmful_activations @ r, -1) * r
         if h_proj.shape[0] < 2:
-            return torch.zeros_like(activation)
+            return mx.zeros_like(activation)
 
         cov = h_proj.T @ h_proj / max(h_proj.shape[0] - 1, 1)
 
-        # The curvature correction is in the direction of maximum
-        # variance orthogonal to r
         try:
-            eigvals = torch.linalg.eigvalsh(cov)
+            eigvals = mx.linalg.eigvalsh(cov, stream=mx.cpu)
             max_eigval = eigvals[-1].item()
             if max_eigval < 1e-10:
-                return torch.zeros_like(activation)
+                return mx.zeros_like(activation)
 
-            # Use power iteration for top eigenvector of projected covariance
-            v = torch.randn(activation.shape[0], device=activation.device)
-            v = v - (v @ r) * r  # orthogonalize against r
+            # Use power iteration for top eigenvector
+            v = mx.random.normal(shape=(activation.shape[0],))
+            v = v - (v @ r) * r
             for _ in range(5):
                 v = cov @ v
                 v = v - (v @ r) * r
-                norm = v.norm()
-                if norm < 1e-10:
-                    return torch.zeros_like(activation)
+                norm = mx.linalg.norm(v)
+                if norm.item() < 1e-10:
+                    return mx.zeros_like(activation)
                 v = v / norm
 
-            # Correction magnitude: K * proj_magnitude^2 / 2
             correction_magnitude = curvature * proj_magnitude ** 2 / 2.0
-
-            # Clamp to prevent instability
             correction_magnitude = max(-0.1, min(0.1, correction_magnitude))
 
             return correction_magnitude * v
         except Exception:
-            return torch.zeros_like(activation)
+            return mx.zeros_like(activation)
 
     def _compute_geodesic_diameter(
-        self, refusal_directions: dict[int, torch.Tensor]
+        self, refusal_directions: dict[int, mx.array]
     ) -> float:
-        """Compute geodesic diameter of refusal directions on the unit sphere.
-
-        The geodesic distance on S^{d-1} between unit vectors u, v is
-        arccos(|u^T v|). The diameter is the maximum over all pairs.
-        """
+        """Compute geodesic diameter of refusal directions on the unit sphere."""
         layers = sorted(refusal_directions.keys())
         if len(layers) < 2:
             return 0.0
@@ -638,15 +581,15 @@ class RiemannianManifoldAnalyzer:
         max_dist = 0.0
         for i, l1 in enumerate(layers):
             r1 = refusal_directions[l1]
-            if r1.norm() < 1e-8:
+            if mx.linalg.norm(r1).item() < 1e-8:
                 continue
-            r1 = r1 / r1.norm()
+            r1 = r1 / mx.linalg.norm(r1)
             for l2 in layers[i + 1:]:
                 r2 = refusal_directions[l2]
-                if r2.norm() < 1e-8:
+                if mx.linalg.norm(r2).item() < 1e-8:
                     continue
-                r2 = r2 / r2.norm()
-                cos_sim = torch.clamp(torch.abs(r1 @ r2), 0.0, 1.0).item()
+                r2 = r2 / mx.linalg.norm(r2)
+                cos_sim = mx.clip(mx.abs(r1 @ r2), 0.0, 1.0).item()
                 dist = math.acos(cos_sim)
                 max_dist = max(max_dist, dist)
 

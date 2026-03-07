@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 
-import torch
+import mlx.core as mx
+import numpy as np
 
 from obliteratus.evaluation.metrics import accuracy, f1_score_metric, perplexity
 
@@ -15,8 +16,8 @@ class TestPerplexity:
         seq_len = 5
         batch_size = 1
 
-        labels = torch.tensor([[0, 1, 2, 3, 4]])
-        logits = torch.full((batch_size, seq_len, vocab_size), -100.0)
+        labels = mx.array([[0, 1, 2, 3, 4]])
+        logits = mx.full((batch_size, seq_len, vocab_size), -100.0)
         # Set high logit for the correct next token
         for t in range(seq_len - 1):
             logits[0, t, labels[0, t + 1]] = 100.0
@@ -29,9 +30,9 @@ class TestPerplexity:
         seq_len = 20
         batch_size = 2
 
-        torch.manual_seed(42)
-        logits = torch.randn(batch_size, seq_len, vocab_size)
-        labels = torch.randint(0, vocab_size, (batch_size, seq_len))
+        mx.random.seed(42)
+        logits = mx.random.normal(shape=(batch_size, seq_len, vocab_size))
+        labels = mx.random.randint(0, vocab_size, shape=(batch_size, seq_len))
 
         ppl = perplexity(logits, labels)
         assert ppl > 10, f"Random logits should yield high perplexity, got {ppl}"

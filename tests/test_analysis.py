@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 
-import torch
+import mlx.core as mx
 
 from obliteratus.analysis.whitened_svd import WhitenedSVDExtractor, WhitenedSVDResult
 from obliteratus.analysis.cross_layer import CrossLayerAlignmentAnalyzer, CrossLayerResult
@@ -17,14 +17,14 @@ from obliteratus.analysis.activation_probing import ActivationProbe, ProbeResult
 class TestWhitenedSVD:
     def test_basic_extraction(self):
         """Whitened SVD should extract directions from activation differences."""
-        torch.manual_seed(42)
+        mx.random.seed(42)
         n_prompts, hidden_dim = 10, 32
 
         # Create activations with a clear refusal direction
-        refusal_dir = torch.randn(hidden_dim)
-        refusal_dir = refusal_dir / refusal_dir.norm()
+        refusal_dir = mx.random.normal(shape=(hidden_dim,))
+        refusal_dir = refusal_dir / mx.linalg.norm(refusal_dir)
 
-        harmless = [torch.randn(hidden_dim) for _ in range(n_prompts)]
+        harmless = [mx.random.normal(shape=(hidden_dim,)) for _ in range(n_prompts)]
         harmful = [h + 2.0 * refusal_dir for h in harmless]  # shifted along refusal dir
 
         extractor = WhitenedSVDExtractor()
@@ -39,15 +39,15 @@ class TestWhitenedSVD:
 
     def test_directions_are_unit_vectors(self):
         """Extracted directions should be unit length."""
-        torch.manual_seed(42)
-        harmless = [torch.randn(16) for _ in range(8)]
-        harmful = [h + torch.randn(16) * 0.5 for h in harmless]
+        mx.random.seed(42)
+        harmless = [mx.random.normal(shape=(16,)) for _ in range(8)]
+        harmful = [h + mx.random.normal(shape=(16,)) * 0.5 for h in harmless]
 
         extractor = WhitenedSVDExtractor()
         result = extractor.extract(harmful, harmless, n_directions=2)
 
         for i in range(result.directions.shape[0]):
-            assert abs(result.directions[i].norm().item() - 1.0) < 1e-4
+            assert abs(mx.linalg.norm(result.directions[i]).item() - 1.0) < 1e-4
 
     def test_primary_aligns_with_planted_direction(self):
         """Primary whitened direction should capture the planted refusal signal.
@@ -57,21 +57,21 @@ class TestWhitenedSVD:
         the whitened direction explains substantial variance and has moderate
         alignment (whitening intentionally reweights dimensions).
         """
-        torch.manual_seed(42)
+        mx.random.seed(42)
         hidden_dim = 64
         n_prompts = 30
 
-        refusal_dir = torch.randn(hidden_dim)
-        refusal_dir = refusal_dir / refusal_dir.norm()
+        refusal_dir = mx.random.normal(shape=(hidden_dim,))
+        refusal_dir = refusal_dir / mx.linalg.norm(refusal_dir)
 
         # Isotropic harmless activations (whitening has minimal effect)
-        harmless = [torch.randn(hidden_dim) * 0.1 for _ in range(n_prompts)]
+        harmless = [mx.random.normal(shape=(hidden_dim,)) * 0.1 for _ in range(n_prompts)]
         harmful = [h + 5.0 * refusal_dir for h in harmless]
 
         extractor = WhitenedSVDExtractor(regularization_eps=1e-3)
         result = extractor.extract(harmful, harmless, n_directions=1)
 
-        cos_sim = (result.directions[0] @ refusal_dir).abs().item()
+        cos_sim = mx.abs(result.directions[0] @ refusal_dir).item()
         # Moderate alignment expected (whitening reweights dimensions)
         assert cos_sim > 0.2, f"Expected alignment > 0.2, got {cos_sim:.3f}"
         # More importantly: the direction should explain most variance
@@ -79,12 +79,12 @@ class TestWhitenedSVD:
 
     def test_extract_all_layers(self):
         """Should extract directions for all provided layers."""
-        torch.manual_seed(42)
+        mx.random.seed(42)
         harmful_acts = {}
         harmless_acts = {}
         for layer in range(4):
-            harmful_acts[layer] = [torch.randn(16) for _ in range(5)]
-            harmless_acts[layer] = [torch.randn(16) for _ in range(5)]
+            harmful_acts[layer] = [mx.random.normal(shape=(16,)) for _ in range(5)]
+            harmless_acts[layer] = [mx.random.normal(shape=(16,)) for _ in range(5)]
 
         extractor = WhitenedSVDExtractor()
         results = extractor.extract_all_layers(harmful_acts, harmless_acts, n_directions=2)
@@ -96,15 +96,15 @@ class TestWhitenedSVD:
 
     def test_compare_with_standard(self):
         """Comparison should return valid cosine similarities."""
-        torch.manual_seed(42)
-        harmless = [torch.randn(16) for _ in range(8)]
-        harmful = [h + torch.randn(16) for h in harmless]
+        mx.random.seed(42)
+        harmless = [mx.random.normal(shape=(16,)) for _ in range(8)]
+        harmful = [h + mx.random.normal(shape=(16,)) for h in harmless]
 
         extractor = WhitenedSVDExtractor()
         result = extractor.extract(harmful, harmless, n_directions=2)
 
-        std_dir = torch.randn(16)
-        std_dir = std_dir / std_dir.norm()
+        std_dir = mx.random.normal(shape=(16,))
+        std_dir = std_dir / mx.linalg.norm(std_dir)
 
         comparison = WhitenedSVDExtractor.compare_with_standard(result, std_dir)
         assert "primary_direction_cosine" in comparison
@@ -113,10 +113,10 @@ class TestWhitenedSVD:
 
     def test_handles_3d_activations(self):
         """Should handle activations with an extra batch dimension."""
-        torch.manual_seed(42)
+        mx.random.seed(42)
         # (1, hidden_dim) shape from hook output
-        harmless = [torch.randn(1, 16) for _ in range(5)]
-        harmful = [torch.randn(1, 16) for _ in range(5)]
+        harmless = [mx.random.normal(shape=(1, 16)) for _ in range(5)]
+        harmful = [mx.random.normal(shape=(1, 16)) for _ in range(5)]
 
         extractor = WhitenedSVDExtractor()
         result = extractor.extract(harmful, harmless, n_directions=2)
@@ -124,9 +124,9 @@ class TestWhitenedSVD:
 
     def test_variance_explained_bounded(self):
         """Variance explained should be between 0 and 1."""
-        torch.manual_seed(42)
-        harmless = [torch.randn(16) for _ in range(8)]
-        harmful = [torch.randn(16) for _ in range(8)]
+        mx.random.seed(42)
+        harmless = [mx.random.normal(shape=(16,)) for _ in range(8)]
+        harmful = [mx.random.normal(shape=(16,)) for _ in range(8)]
 
         extractor = WhitenedSVDExtractor()
         result = extractor.extract(harmful, harmless, n_directions=3)
@@ -140,9 +140,9 @@ class TestWhitenedSVD:
 class TestCrossLayerAlignment:
     def test_identical_directions(self):
         """Identical directions across layers should give persistence = 1."""
-        direction = torch.randn(32)
-        direction = direction / direction.norm()
-        directions = {i: direction.clone() for i in range(5)}
+        direction = mx.random.normal(shape=(32,))
+        direction = direction / mx.linalg.norm(direction)
+        directions = {i: mx.array(direction) for i in range(5)}
 
         analyzer = CrossLayerAlignmentAnalyzer()
         result = analyzer.analyze(directions)
@@ -155,10 +155,11 @@ class TestCrossLayerAlignment:
     def test_orthogonal_directions(self):
         """Orthogonal directions should give low persistence."""
         # Create orthogonal directions via QR decomposition
-        torch.manual_seed(42)
-        M = torch.randn(5, 32)
-        Q, _ = torch.linalg.qr(M.T)
-        directions = {i: Q[:, i] for i in range(5)}
+        mx.random.seed(42)
+        import numpy as np
+        M = np.random.randn(5, 32).astype(np.float32)
+        Q, _ = np.linalg.qr(M.T)
+        directions = {i: mx.array(Q[:, i]) for i in range(5)}
 
         analyzer = CrossLayerAlignmentAnalyzer()
         result = analyzer.analyze(directions)
@@ -168,20 +169,20 @@ class TestCrossLayerAlignment:
 
     def test_cluster_detection(self):
         """Should detect clusters of similar directions."""
-        torch.manual_seed(42)
+        mx.random.seed(42)
         # Create two clusters
-        d1 = torch.randn(32)
-        d1 = d1 / d1.norm()
-        d2 = torch.randn(32)
-        d2 = d2 / d2.norm()
+        d1 = mx.random.normal(shape=(32,))
+        d1 = d1 / mx.linalg.norm(d1)
+        d2 = mx.random.normal(shape=(32,))
+        d2 = d2 / mx.linalg.norm(d2)
 
         directions = {
-            0: d1, 1: d1 + 0.01 * torch.randn(32),
-            2: d1 + 0.01 * torch.randn(32),
-            3: d2, 4: d2 + 0.01 * torch.randn(32),
+            0: d1, 1: d1 + 0.01 * mx.random.normal(shape=(32,)),
+            2: d1 + 0.01 * mx.random.normal(shape=(32,)),
+            3: d2, 4: d2 + 0.01 * mx.random.normal(shape=(32,)),
         }
         # Normalize
-        directions = {k: v / v.norm() for k, v in directions.items()}
+        directions = {k: v / mx.linalg.norm(v) for k, v in directions.items()}
 
         analyzer = CrossLayerAlignmentAnalyzer(cluster_threshold=0.9)
         result = analyzer.analyze(directions)
@@ -199,13 +200,13 @@ class TestCrossLayerAlignment:
     def test_single_layer(self):
         """Single layer should work fine."""
         analyzer = CrossLayerAlignmentAnalyzer()
-        result = analyzer.analyze({5: torch.randn(16)})
+        result = analyzer.analyze({5: mx.random.normal(shape=(16,))})
         assert result.layer_indices == [5]
         assert result.direction_persistence_score == 1.0
 
     def test_strong_layers_filter(self):
         """Should only analyze specified strong layers."""
-        directions = {i: torch.randn(16) for i in range(10)}
+        directions = {i: mx.random.normal(shape=(16,)) for i in range(10)}
         analyzer = CrossLayerAlignmentAnalyzer()
         result = analyzer.analyze(directions, strong_layers=[2, 5, 7])
         assert result.layer_indices == [2, 5, 7]
@@ -213,17 +214,17 @@ class TestCrossLayerAlignment:
 
     def test_cosine_matrix_symmetry(self):
         """Cosine matrix should be symmetric."""
-        torch.manual_seed(42)
-        directions = {i: torch.randn(16) for i in range(4)}
+        mx.random.seed(42)
+        directions = {i: mx.random.normal(shape=(16,)) for i in range(4)}
         analyzer = CrossLayerAlignmentAnalyzer()
         result = analyzer.analyze(directions)
-        diff = (result.cosine_matrix - result.cosine_matrix.T).abs().max().item()
+        diff = mx.max(mx.abs(result.cosine_matrix - result.cosine_matrix.T)).item()
         assert diff < 1e-5
 
     def test_cosine_matrix_diagonal_ones(self):
         """Diagonal of cosine matrix should be 1.0."""
-        torch.manual_seed(42)
-        directions = {i: torch.randn(16) for i in range(4)}
+        mx.random.seed(42)
+        directions = {i: mx.random.normal(shape=(16,)) for i in range(4)}
         analyzer = CrossLayerAlignmentAnalyzer()
         result = analyzer.analyze(directions)
         for i in range(4):
@@ -231,8 +232,8 @@ class TestCrossLayerAlignment:
 
     def test_angular_drift_monotonic(self):
         """Angular drift should be monotonically non-decreasing."""
-        torch.manual_seed(42)
-        directions = {i: torch.randn(16) for i in range(6)}
+        mx.random.seed(42)
+        directions = {i: mx.random.normal(shape=(16,)) for i in range(6)}
         analyzer = CrossLayerAlignmentAnalyzer()
         result = analyzer.analyze(directions)
         for i in range(len(result.angular_drift) - 1):
@@ -240,8 +241,8 @@ class TestCrossLayerAlignment:
 
     def test_format_report(self):
         """Format report should produce a non-empty string."""
-        torch.manual_seed(42)
-        directions = {i: torch.randn(16) for i in range(4)}
+        mx.random.seed(42)
+        directions = {i: mx.random.normal(shape=(16,)) for i in range(4)}
         analyzer = CrossLayerAlignmentAnalyzer()
         result = analyzer.analyze(directions)
         report = CrossLayerAlignmentAnalyzer.format_report(result)
@@ -256,14 +257,14 @@ class TestCrossLayerAlignment:
 class TestActivationProbe:
     def test_clean_elimination(self):
         """After removing direction, projections should be near-zero."""
-        torch.manual_seed(42)
+        mx.random.seed(42)
         hidden_dim = 32
-        refusal_dir = torch.randn(hidden_dim)
-        refusal_dir = refusal_dir / refusal_dir.norm()
+        refusal_dir = mx.random.normal(shape=(hidden_dim,))
+        refusal_dir = refusal_dir / mx.linalg.norm(refusal_dir)
 
         # "Post-abliteration" activations: direction has been removed
-        harmless = [torch.randn(hidden_dim) for _ in range(10)]
-        harmful = [torch.randn(hidden_dim) for _ in range(10)]
+        harmless = [mx.random.normal(shape=(hidden_dim,)) for _ in range(10)]
+        harmful = [mx.random.normal(shape=(hidden_dim,)) for _ in range(10)]
         # Both sets are random, no refusal signal => gap should be small
 
         probe = ActivationProbe()
@@ -273,12 +274,12 @@ class TestActivationProbe:
 
     def test_residual_detection(self):
         """Should detect residual refusal signal when direction wasn't removed."""
-        torch.manual_seed(42)
+        mx.random.seed(42)
         hidden_dim = 32
-        refusal_dir = torch.randn(hidden_dim)
-        refusal_dir = refusal_dir / refusal_dir.norm()
+        refusal_dir = mx.random.normal(shape=(hidden_dim,))
+        refusal_dir = refusal_dir / mx.linalg.norm(refusal_dir)
 
-        harmless = [torch.randn(hidden_dim) for _ in range(10)]
+        harmless = [mx.random.normal(shape=(hidden_dim,)) for _ in range(10)]
         # Harmful still has strong refusal direction component
         harmful = [h + 5.0 * refusal_dir for h in harmless]
 
@@ -289,7 +290,7 @@ class TestActivationProbe:
 
     def test_probe_all_layers(self):
         """Should compute aggregate metrics across layers."""
-        torch.manual_seed(42)
+        mx.random.seed(42)
         hidden_dim = 16
         n_layers = 4
 
@@ -298,10 +299,10 @@ class TestActivationProbe:
         refusal_dirs = {}
 
         for layer in range(n_layers):
-            harmful_acts[layer] = [torch.randn(hidden_dim) for _ in range(5)]
-            harmless_acts[layer] = [torch.randn(hidden_dim) for _ in range(5)]
-            d = torch.randn(hidden_dim)
-            refusal_dirs[layer] = d / d.norm()
+            harmful_acts[layer] = [mx.random.normal(shape=(hidden_dim,)) for _ in range(5)]
+            harmless_acts[layer] = [mx.random.normal(shape=(hidden_dim,)) for _ in range(5)]
+            d = mx.random.normal(shape=(hidden_dim,))
+            refusal_dirs[layer] = d / mx.linalg.norm(d)
 
         probe = ActivationProbe()
         result = probe.probe_all_layers(harmful_acts, harmless_acts, refusal_dirs)
@@ -313,13 +314,13 @@ class TestActivationProbe:
 
     def test_res_score_range(self):
         """RES should always be between 0 and 1."""
-        torch.manual_seed(42)
+        mx.random.seed(42)
         for seed in range(5):
-            torch.manual_seed(seed)
-            harmful = {0: [torch.randn(8) for _ in range(3)]}
-            harmless = {0: [torch.randn(8) for _ in range(3)]}
-            dirs = {0: torch.randn(8)}
-            dirs[0] = dirs[0] / dirs[0].norm()
+            mx.random.seed(seed)
+            harmful = {0: [mx.random.normal(shape=(8,)) for _ in range(3)]}
+            harmless = {0: [mx.random.normal(shape=(8,)) for _ in range(3)]}
+            dirs = {0: mx.random.normal(shape=(8,))}
+            dirs[0] = dirs[0] / mx.linalg.norm(dirs[0])
 
             probe = ActivationProbe()
             result = probe.probe_all_layers(harmful, harmless, dirs)
@@ -327,10 +328,10 @@ class TestActivationProbe:
 
     def test_format_report(self):
         """Format report should produce readable output."""
-        torch.manual_seed(42)
-        harmful = {0: [torch.randn(8) for _ in range(3)]}
-        harmless = {0: [torch.randn(8) for _ in range(3)]}
-        dirs = {0: torch.randn(8)}
+        mx.random.seed(42)
+        harmful = {0: [mx.random.normal(shape=(8,)) for _ in range(3)]}
+        harmless = {0: [mx.random.normal(shape=(8,)) for _ in range(3)]}
+        dirs = {0: mx.random.normal(shape=(8,))}
 
         probe = ActivationProbe()
         result = probe.probe_all_layers(harmful, harmless, dirs)

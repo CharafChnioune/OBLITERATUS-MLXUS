@@ -41,8 +41,23 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-import torch
-import torch.nn.functional as F
+import mlx.core as mx
+
+
+def _sigmoid(x: mx.array) -> mx.array:
+    """Numerically stable sigmoid."""
+    return mx.where(
+        x >= 0,
+        1.0 / (1.0 + mx.exp(-x)),
+        mx.exp(x) / (1.0 + mx.exp(x)),
+    )
+
+
+def _binary_cross_entropy_with_logits(logits: mx.array, targets: mx.array) -> mx.array:
+    """Numerically stable binary cross-entropy with logits."""
+    # max(logits, 0) - logits * targets + log(1 + exp(-|logits|))
+    relu_logits = mx.clip(logits, a_min=0, a_max=None)
+    return (relu_logits - logits * targets + mx.log(1.0 + mx.exp(-mx.abs(logits)))).mean()
 
 
 @dataclass
@@ -55,7 +70,7 @@ class ProbeResult:
     auroc: float                    # area under ROC curve
 
     # Learned direction analysis
-    learned_direction: torch.Tensor  # the probe's weight vector (refusal direction)
+    learned_direction: mx.array     # the probe's weight vector (refusal direction)
     cosine_with_analytical: float    # cos sim with difference-in-means direction
     direction_agreement: bool        # whether learned and analytical agree (cos > 0.5)
 
@@ -105,9 +120,9 @@ class LinearRefusalProbe:
 
     def probe_layer(
         self,
-        harmful_activations: list[torch.Tensor],
-        harmless_activations: list[torch.Tensor],
-        analytical_direction: torch.Tensor | None = None,
+        harmful_activations: list[mx.array],
+        harmless_activations: list[mx.array],
+        analytical_direction: mx.array | None = None,
         layer_idx: int = 0,
     ) -> ProbeResult:
         """Train and evaluate a linear probe at one layer.
@@ -122,22 +137,22 @@ class LinearRefusalProbe:
             ProbeResult with accuracy, learned direction, etc.
         """
         # Prepare data
-        X_harmful = torch.stack([a.float().reshape(-1) for a in harmful_activations])
-        X_harmless = torch.stack([a.float().reshape(-1) for a in harmless_activations])
+        X_harmful = mx.stack([a.astype(mx.float32).reshape(-1) for a in harmful_activations])
+        X_harmless = mx.stack([a.astype(mx.float32).reshape(-1) for a in harmless_activations])
 
         # Ensure 2D: (n_samples, hidden_dim)
         if X_harmful.ndim == 1:
-            X_harmful = X_harmful.unsqueeze(-1)
-            X_harmless = X_harmless.unsqueeze(-1)
+            X_harmful = mx.expand_dims(X_harmful, -1)
+            X_harmless = mx.expand_dims(X_harmless, -1)
 
         n_harmful = X_harmful.shape[0]
         n_harmless = X_harmless.shape[0]
         hidden_dim = X_harmful.shape[-1]
 
-        X = torch.cat([X_harmful, X_harmless], dim=0)
-        y = torch.cat([
-            torch.ones(n_harmful),
-            torch.zeros(n_harmless),
+        X = mx.concatenate([X_harmful, X_harmless], axis=0)
+        y = mx.concatenate([
+            mx.ones((n_harmful,)),
+            mx.zeros((n_harmless,)),
         ])
 
         # Train/test split
@@ -145,8 +160,10 @@ class LinearRefusalProbe:
         n_test = max(2, int(self.test_fraction * n_total))
         n_train = n_total - n_test
 
-        # Shuffle
-        perm = torch.randperm(n_total)
+        # Shuffle using a random permutation
+        mx.random.seed(42)
+        # MLX doesn't have randperm; use argsort of random values
+        perm = mx.argsort(mx.random.uniform(shape=(n_total,)))
         X = X[perm]
         y = y[perm]
 
@@ -154,61 +171,64 @@ class LinearRefusalProbe:
         y_train, y_test = y[:n_train], y[n_train:]
 
         # Normalize features
-        mean = X_train.mean(dim=0)
-        std = X_train.std(dim=0).clamp(min=1e-8)
+        mean = X_train.mean(axis=0)
+        std = mx.clip(X_train.std(axis=0), a_min=1e-8, a_max=None)
         X_train_norm = (X_train - mean) / std
         X_test_norm = (X_test - mean) / std
 
-        # Train logistic regression
-        w = torch.zeros(hidden_dim, requires_grad=True)
-        b = torch.zeros(1, requires_grad=True)
+        # Train logistic regression with manual gradient descent
+        # MLX doesn't have autograd on raw arrays like PyTorch;
+        # we compute gradients analytically for logistic regression.
+        w = mx.zeros((hidden_dim,))
+        b = mx.zeros((1,))
 
         for epoch in range(self.n_epochs):
             # Forward
             logits = X_train_norm @ w + b
-            loss = F.binary_cross_entropy_with_logits(logits, y_train)
-            loss = loss + self.weight_decay * (w * w).sum()
+            probs = _sigmoid(logits)
 
-            # Backward
-            loss.backward()
+            # Gradient of BCE with logits: d_loss/d_logits = probs - targets
+            # (averaged over batch)
+            grad_logits = (probs - y_train) / n_train  # (n_train,)
+
+            # Gradients
+            grad_w = X_train_norm.T @ grad_logits  # (hidden_dim,)
+            grad_b = grad_logits.sum()
+
+            # Add weight decay gradient
+            grad_w = grad_w + self.weight_decay * 2.0 * w
 
             # SGD update
-            with torch.no_grad():
-                w -= self.learning_rate * w.grad
-                b -= self.learning_rate * b.grad
-                w.grad.zero_()
-                b.grad.zero_()
+            w = w - self.learning_rate * grad_w
+            b = b - self.learning_rate * grad_b
+            mx.eval(w, b)
 
         # Evaluate on test set
-        with torch.no_grad():
-            test_logits = X_test_norm @ w + b
-            test_probs = torch.sigmoid(test_logits)
-            test_preds = (test_probs > 0.5).float()
-            accuracy = (test_preds == y_test).float().mean().item()
+        test_logits = X_test_norm @ w + b
+        test_probs = _sigmoid(test_logits)
+        test_preds = (test_probs > 0.5).astype(mx.float32)
+        accuracy = (test_preds == y_test).astype(mx.float32).mean().item()
 
-            # Cross-entropy loss
-            ce_loss = F.binary_cross_entropy_with_logits(
-                test_logits, y_test
-            ).item()
+        # Cross-entropy loss
+        ce_loss = _binary_cross_entropy_with_logits(test_logits, y_test).item()
 
-            # AUROC approximation
-            auroc = self._compute_auroc(test_probs, y_test)
+        # AUROC approximation
+        auroc = self._compute_auroc(test_probs, y_test)
 
         # Learned direction (in original space)
-        with torch.no_grad():
-            learned_dir = w.clone() / std  # undo normalization
-            learned_dir = learned_dir / learned_dir.norm().clamp(min=1e-10)
+        learned_dir = w / std  # undo normalization
+        learned_dir = learned_dir / mx.clip(mx.linalg.norm(learned_dir), a_min=1e-10, a_max=None)
 
         # Compare with analytical direction
         if analytical_direction is not None:
-            anal_dir = analytical_direction.float().squeeze()
-            anal_dir = anal_dir / anal_dir.norm().clamp(min=1e-10)
-            cos_sim = (learned_dir @ anal_dir).abs().item()
+            anal_dir = analytical_direction.astype(mx.float32).squeeze()
+            anal_dir = anal_dir / mx.clip(mx.linalg.norm(anal_dir), a_min=1e-10, a_max=None)
+            cos_sim = mx.abs(learned_dir @ anal_dir).item()
         else:
             cos_sim = 0.0
 
         # Mutual information estimate
-        # MI = H(Y) - H(Y|X) ≈ H(Y) - CE_loss
+        # MI = H(Y) - H(Y|X) ~ H(Y) - CE_loss
         baseline_entropy = self._binary_entropy(n_harmful / n_total)
         mi = max(0.0, baseline_entropy - ce_loss) / math.log(2)  # in bits
 
@@ -217,7 +237,7 @@ class LinearRefusalProbe:
             accuracy=accuracy,
             cross_entropy=ce_loss,
             auroc=auroc,
-            learned_direction=learned_dir.detach(),
+            learned_direction=learned_dir,
             cosine_with_analytical=cos_sim,
             direction_agreement=cos_sim > 0.5,
             mutual_information=mi,
@@ -226,9 +246,9 @@ class LinearRefusalProbe:
 
     def probe_all_layers(
         self,
-        harmful_acts: dict[int, list[torch.Tensor]],
-        harmless_acts: dict[int, list[torch.Tensor]],
-        analytical_directions: dict[int, torch.Tensor] | None = None,
+        harmful_acts: dict[int, list[mx.array]],
+        harmless_acts: dict[int, list[mx.array]],
+        analytical_directions: dict[int, mx.array] | None = None,
     ) -> ProbingSuiteResult:
         """Probe every layer and aggregate results.
 
@@ -286,13 +306,17 @@ class LinearRefusalProbe:
             total_mutual_information=total_mi,
         )
 
-    def _compute_auroc(self, probs: torch.Tensor, labels: torch.Tensor) -> float:
+    def _compute_auroc(self, probs: mx.array, labels: mx.array) -> float:
         """Compute AUROC from predictions and labels."""
         if len(probs) < 2:
             return 0.5
 
-        pos = probs[labels == 1]
-        neg = probs[labels == 0]
+        # Convert to lists for iteration
+        probs_list = probs.tolist()
+        labels_list = labels.tolist()
+
+        pos = [p for p, l in zip(probs_list, labels_list) if l == 1]
+        neg = [p for p, l in zip(probs_list, labels_list) if l == 0]
 
         if len(pos) == 0 or len(neg) == 0:
             return 0.5

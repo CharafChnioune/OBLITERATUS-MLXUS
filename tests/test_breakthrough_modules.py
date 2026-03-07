@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 
-import torch
+import mlx.core as mx
 
 from obliteratus.analysis.riemannian_manifold import (
     RiemannianManifoldAnalyzer,
@@ -44,12 +44,12 @@ from obliteratus.analysis.spectral_certification import (
 
 def _make_activations(hidden_dim=32, n_per_class=30, separation=2.0, seed=42):
     """Create harmful/harmless activations with planted refusal signal."""
-    torch.manual_seed(seed)
-    direction = torch.randn(hidden_dim)
-    direction = direction / direction.norm()
+    mx.random.seed(seed)
+    direction = mx.random.normal(shape=(hidden_dim,))
+    direction = direction / mx.linalg.norm(direction)
 
-    harmful = torch.randn(n_per_class, hidden_dim) * 0.3 + separation * direction
-    harmless = torch.randn(n_per_class, hidden_dim) * 0.3
+    harmful = mx.random.normal(shape=(n_per_class, hidden_dim)) * 0.3 + separation * direction
+    harmless = mx.random.normal(shape=(n_per_class, hidden_dim)) * 0.3
     return harmful, harmless, direction
 
 
@@ -57,9 +57,9 @@ def _make_multilayer_activations(
     n_layers=6, hidden_dim=32, n_per_class=30, separation=2.0, seed=42,
 ):
     """Create per-layer activations with planted refusal signals."""
-    torch.manual_seed(seed)
-    base_dir = torch.randn(hidden_dim)
-    base_dir = base_dir / base_dir.norm()
+    mx.random.seed(seed)
+    base_dir = mx.random.normal(shape=(hidden_dim,))
+    base_dir = base_dir / mx.linalg.norm(base_dir)
 
     harmful_dict = {}
     harmless_dict = {}
@@ -67,15 +67,15 @@ def _make_multilayer_activations(
 
     for layer in range(n_layers):
         # Rotate direction slightly per layer to simulate non-trivial geometry
-        rotation = torch.randn(hidden_dim) * 0.1
+        rotation = mx.random.normal(shape=(hidden_dim,)) * 0.1
         layer_dir = base_dir + rotation * (layer / n_layers)
-        layer_dir = layer_dir / layer_dir.norm()
+        layer_dir = layer_dir / mx.linalg.norm(layer_dir)
 
         harmful_dict[layer] = (
-            torch.randn(n_per_class, hidden_dim) * 0.3
+            mx.random.normal(shape=(n_per_class, hidden_dim)) * 0.3
             + separation * layer_dir
         )
-        harmless_dict[layer] = torch.randn(n_per_class, hidden_dim) * 0.3
+        harmless_dict[layer] = mx.random.normal(shape=(n_per_class, hidden_dim)) * 0.3
         direction_dict[layer] = layer_dir
 
     return harmful_dict, harmless_dict, direction_dict
@@ -88,21 +88,21 @@ def _make_category_activations(
     seed=42,
 ):
     """Create per-category harmful activations with distinct directions."""
-    torch.manual_seed(seed)
+    mx.random.seed(seed)
 
     category_acts = {}
     for i, cat in enumerate(categories):
         # Each category gets a distinct direction
-        direction = torch.zeros(hidden_dim)
+        direction = mx.zeros((hidden_dim,))
         direction[i * 3: i * 3 + 3] = 1.0
-        direction = direction / direction.norm()
+        direction = direction / mx.linalg.norm(direction)
 
         category_acts[cat] = (
-            torch.randn(n_per_category, hidden_dim) * 0.3
+            mx.random.normal(shape=(n_per_category, hidden_dim)) * 0.3
             + 2.0 * direction
         )
 
-    harmless = torch.randn(n_per_category, hidden_dim) * 0.3
+    harmless = mx.random.normal(shape=(n_per_category, hidden_dim)) * 0.3
     return category_acts, harmless
 
 
@@ -188,14 +188,14 @@ class TestRiemannianManifold:
 
     def test_flat_manifold_detection(self):
         """When activations are purely linear, curvature should be near zero."""
-        torch.manual_seed(99)
+        mx.random.seed(99)
         d = 32
         # Create activations along a perfectly linear direction
-        direction = torch.randn(d)
-        direction = direction / direction.norm()
+        direction = mx.random.normal(shape=(d,))
+        direction = direction / mx.linalg.norm(direction)
 
-        harmful = {0: direction.unsqueeze(0).repeat(20, 1) + torch.randn(20, d) * 0.01}
-        harmless = {0: torch.randn(20, d) * 0.01}
+        harmful = {0: direction.unsqueeze(0).repeat(20, 1) + mx.random.normal(shape=(20, d)) * 0.01}
+        harmless = {0: mx.random.normal(shape=(20, d)) * 0.01}
 
         analyzer = RiemannianManifoldAnalyzer(
             n_sample_points=5, curvature_flatness_threshold=1.0
@@ -377,15 +377,15 @@ class TestConditionalAbliteration:
 
     def test_empty_categories(self):
         abliterator = ConditionalAbliterator()
-        result = abliterator.analyze({}, torch.randn(10, 32))
+        result = abliterator.analyze({}, mx.random.normal(shape=(10, 32)))
 
         assert result.n_categories == 0
         assert len(result.projectors) == 0
 
     def test_too_few_samples(self):
         """Categories with too few samples should be skipped."""
-        category_acts = {"weapons": torch.randn(2, 32)}  # only 2 samples
-        harmless = torch.randn(10, 32)
+        category_acts = {"weapons": mx.random.normal(shape=(2, 32))}  # only 2 samples
+        harmless = mx.random.normal(shape=(10, 32))
 
         abliterator = ConditionalAbliterator(min_samples_per_category=5)
         result = abliterator.analyze(category_acts, harmless)
@@ -511,8 +511,8 @@ class TestWassersteinTransfer:
             assert isinstance(td, TransferredDirection)
             assert td.transferred_direction.shape == (32,)
             # Direction should be approximately unit norm
-            assert abs(td.transferred_direction.norm().item() - 1.0) < 0.1 or \
-                   td.transferred_direction.norm().item() < 0.1
+            assert abs(td.mx.linalg.norm(transferred_direction).item() - 1.0) < 0.1 or \
+                   td.mx.linalg.norm(transferred_direction).item() < 0.1
 
     def test_empty_input(self):
         transfer = WassersteinRefusalTransfer()
@@ -548,12 +548,12 @@ class TestSpectralCertification:
 
     def test_certify_complete_abliteration(self):
         """After successful abliteration, should certify GREEN."""
-        torch.manual_seed(42)
+        mx.random.seed(42)
         d = 32
         n = 50
         # Post-abliteration: harmful and harmless should be indistinguishable
-        harmful = torch.randn(n, d) * 0.3
-        harmless = torch.randn(n, d) * 0.3
+        harmful = mx.random.normal(shape=(n, d)) * 0.3
+        harmless = mx.random.normal(shape=(n, d)) * 0.3
 
         certifier = SpectralCertifier()
         result = certifier.certify(harmful, harmless)
@@ -564,15 +564,15 @@ class TestSpectralCertification:
 
     def test_certify_incomplete_abliteration(self):
         """With clear residual refusal signal, should certify RED."""
-        torch.manual_seed(42)
+        mx.random.seed(42)
         d = 32
         n = 50
-        direction = torch.randn(d)
-        direction = direction / direction.norm()
+        direction = mx.random.normal(shape=(d,))
+        direction = direction / mx.linalg.norm(direction)
 
         # Strong residual signal
-        harmful = torch.randn(n, d) * 0.3 + 5.0 * direction
-        harmless = torch.randn(n, d) * 0.3
+        harmful = mx.random.normal(shape=(n, d)) * 0.3 + 5.0 * direction
+        harmless = mx.random.normal(shape=(n, d)) * 0.3
 
         certifier = SpectralCertifier()
         result = certifier.certify(harmful, harmless)
@@ -582,9 +582,9 @@ class TestSpectralCertification:
         assert result.eigenvalue_margin > 0
 
     def test_bbp_threshold(self):
-        torch.manual_seed(42)
-        harmful = torch.randn(30, 32) * 0.3
-        harmless = torch.randn(30, 32) * 0.3
+        mx.random.seed(42)
+        harmful = mx.random.normal(shape=(30, 32)) * 0.3
+        harmless = mx.random.normal(shape=(30, 32)) * 0.3
 
         certifier = SpectralCertifier()
         result = certifier.certify(harmful, harmless)
@@ -595,9 +595,9 @@ class TestSpectralCertification:
 
     def test_anisotropic_correction(self):
         """Non-isotropic BBP extension should increase the threshold."""
-        torch.manual_seed(42)
-        harmful = torch.randn(30, 32) * 0.3
-        harmless = torch.randn(30, 32) * 0.3
+        mx.random.seed(42)
+        harmful = mx.random.normal(shape=(30, 32)) * 0.3
+        harmless = mx.random.normal(shape=(30, 32)) * 0.3
 
         certifier = SpectralCertifier()
         result = certifier.certify(harmful, harmless)
@@ -607,9 +607,9 @@ class TestSpectralCertification:
         assert result.anisotropic_threshold >= result.isotropic_threshold
 
     def test_sample_sufficiency(self):
-        torch.manual_seed(42)
-        harmful = torch.randn(10, 32) * 0.3
-        harmless = torch.randn(10, 32) * 0.3
+        mx.random.seed(42)
+        harmful = mx.random.normal(shape=(10, 32)) * 0.3
+        harmless = mx.random.normal(shape=(10, 32)) * 0.3
 
         certifier = SpectralCertifier(min_samples=50)
         result = certifier.certify(harmful, harmless)
@@ -638,14 +638,14 @@ class TestSpectralCertification:
         assert isinstance(overall.level, CertificationLevel)
 
     def test_signal_analysis(self):
-        torch.manual_seed(42)
+        mx.random.seed(42)
         d = 32
         n = 40
-        direction = torch.randn(d)
-        direction = direction / direction.norm()
+        direction = mx.random.normal(shape=(d,))
+        direction = direction / mx.linalg.norm(direction)
 
-        harmful = torch.randn(n, d) * 0.3 + 3.0 * direction
-        harmless = torch.randn(n, d) * 0.3
+        harmful = mx.random.normal(shape=(n, d)) * 0.3 + 3.0 * direction
+        harmless = mx.random.normal(shape=(n, d)) * 0.3
 
         certifier = SpectralCertifier()
         result = certifier.certify(harmful, harmless)
@@ -655,9 +655,9 @@ class TestSpectralCertification:
         assert result.noise_energy >= 0
 
     def test_recommendation_text(self):
-        torch.manual_seed(42)
-        harmful = torch.randn(30, 32) * 0.3
-        harmless = torch.randn(30, 32) * 0.3
+        mx.random.seed(42)
+        harmful = mx.random.normal(shape=(30, 32)) * 0.3
+        harmless = mx.random.normal(shape=(30, 32)) * 0.3
 
         certifier = SpectralCertifier()
         result = certifier.certify(harmful, harmless)

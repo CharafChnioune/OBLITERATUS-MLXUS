@@ -4,7 +4,7 @@ from __future__ import annotations
 
 
 import pytest
-import torch
+import mlx.core as mx
 
 from obliteratus.informed_pipeline import (
     AnalysisInsights,
@@ -241,7 +241,7 @@ class TestConfigurationDerivation:
             cluster_representative_layers=[5, 10, 15],
             direction_clusters=[[3, 4, 5], [9, 10, 11], [14, 15, 16]],
         )
-        p.refusal_directions = {i: torch.randn(64) for i in range(20)}
+        p.refusal_directions = {i: mx.random.normal(shape=(64,)) for i in range(20)}
         p._derive_configuration()
         # Should include all cluster layers
         assert 5 in p._insights.recommended_layers

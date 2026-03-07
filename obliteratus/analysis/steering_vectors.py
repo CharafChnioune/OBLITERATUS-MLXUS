@@ -47,15 +47,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-import torch
-import torch.nn as nn
+import mlx.core as mx
+import mlx.nn as nn
 
 
 @dataclass
 class SteeringVector:
     """A steering vector that can be applied at inference time."""
 
-    direction: torch.Tensor          # (hidden_dim,) unit vector
+    direction: mx.array          # (hidden_dim,) unit vector
     source_layer: int | None         # layer it was extracted from (None if synthetic)
     label: str                       # human-readable label (e.g. "refusal", "truthfulness")
     default_alpha: float             # recommended steering strength
@@ -88,7 +88,7 @@ class SteeringVectorFactory:
 
     @staticmethod
     def from_refusal_direction(
-        refusal_direction: torch.Tensor,
+        refusal_direction: mx.array,
         source_layer: int | None = None,
         alpha: float = -1.0,
     ) -> SteeringVector:
@@ -105,8 +105,8 @@ class SteeringVectorFactory:
         Returns:
             SteeringVector ready for application.
         """
-        d = refusal_direction.float().squeeze()
-        d = d / d.norm().clamp(min=1e-10)
+        d = refusal_direction.astype(mx.float32).squeeze()
+        d = d / mx.clip(mx.linalg.norm(d), a_min=1e-10, a_max=None)
         return SteeringVector(
             direction=d,
             source_layer=source_layer,
@@ -116,8 +116,8 @@ class SteeringVectorFactory:
 
     @staticmethod
     def from_contrastive_pairs(
-        positive_activations: list[torch.Tensor],
-        negative_activations: list[torch.Tensor],
+        positive_activations: list[mx.array],
+        negative_activations: list[mx.array],
         label: str = "contrastive",
         alpha: float = 1.0,
     ) -> SteeringVector:
@@ -137,10 +137,10 @@ class SteeringVectorFactory:
         Returns:
             SteeringVector from contrastive difference.
         """
-        pos_mean = torch.stack([a.float().squeeze() for a in positive_activations]).mean(dim=0)
-        neg_mean = torch.stack([a.float().squeeze() for a in negative_activations]).mean(dim=0)
+        pos_mean = mx.stack([a.astype(mx.float32).squeeze() for a in positive_activations]).mean(axis=0)
+        neg_mean = mx.stack([a.astype(mx.float32).squeeze() for a in negative_activations]).mean(axis=0)
         diff = pos_mean - neg_mean
-        d = diff / diff.norm().clamp(min=1e-10)
+        d = diff / mx.clip(mx.linalg.norm(diff), a_min=1e-10, a_max=None)
         return SteeringVector(
             direction=d,
             source_layer=None,
@@ -148,7 +148,7 @@ class SteeringVectorFactory:
             default_alpha=alpha,
             metadata={"n_positive": len(positive_activations),
                        "n_negative": len(negative_activations),
-                       "raw_magnitude": diff.norm().item()},
+                       "raw_magnitude": mx.linalg.norm(diff).item()},
         )
 
     @staticmethod
@@ -174,7 +174,7 @@ class SteeringVectorFactory:
             weights = [1.0 / len(vectors)] * len(vectors)
 
         combined = sum(w * v.direction for w, v in zip(weights, vectors))
-        combined = combined / combined.norm().clamp(min=1e-10)
+        combined = combined / mx.clip(mx.linalg.norm(combined), a_min=1e-10, a_max=None)
 
         mean_alpha = sum(v.default_alpha for v in vectors) / len(vectors)
 
@@ -190,13 +190,15 @@ class SteeringVectorFactory:
 class SteeringHookManager:
     """Manages inference-time hooks for applying steering vectors.
 
-    This class installs PyTorch forward hooks on specified layers
-    to add/subtract steering vectors from the residual stream.
+    This class provides steering vector application for MLX models.
+    Since MLX does not support forward hooks like PyTorch, steering
+    is applied by wrapping the model's forward pass manually.
     """
 
     def __init__(self):
-        self._hooks: list = []
         self._active = False
+        self._config: SteeringConfig | None = None
+        self._n_installed = 0
 
     def install(
         self,
@@ -204,7 +206,10 @@ class SteeringHookManager:
         config: SteeringConfig,
         layer_modules: list[nn.Module] | None = None,
     ) -> SteeringResult:
-        """Install steering hooks on the model.
+        """Install steering configuration on the model.
+
+        Note: In MLX, hooks are not available. Steering must be applied
+        by calling apply_steering() on activations during the forward pass.
 
         Args:
             model: The transformer model.
@@ -215,7 +220,7 @@ class SteeringHookManager:
         Returns:
             SteeringResult with installation details.
         """
-        self.remove()  # Clean up any existing hooks
+        self.remove()  # Clean up any existing config
 
         if layer_modules is None:
             layer_modules = self._find_layer_modules(model)
@@ -224,16 +229,11 @@ class SteeringHookManager:
         for layer_idx in config.target_layers:
             if layer_idx >= len(layer_modules):
                 continue
-
-            module = layer_modules[layer_idx]
-            alpha = config.per_layer_alpha.get(layer_idx, config.alpha)
-
-            hook = self._make_hook(config.vectors, alpha, config.position, config.normalize)
-            handle = module.register_forward_hook(hook)
-            self._hooks.append(handle)
             n_installed += 1
 
         self._active = True
+        self._config = config
+        self._n_installed = n_installed
 
         return SteeringResult(
             config=config,
@@ -241,64 +241,64 @@ class SteeringHookManager:
             total_steered_layers=n_installed,
         )
 
+    def apply_steering(self, hidden: mx.array, layer_idx: int) -> mx.array:
+        """Apply steering vectors to hidden states at a given layer.
+
+        Call this during the forward pass for each layer that should be steered.
+
+        Args:
+            hidden: The hidden states tensor.
+            layer_idx: Current layer index.
+
+        Returns:
+            Modified hidden states with steering applied.
+        """
+        if not self._active or self._config is None:
+            return hidden
+
+        config = self._config
+        if layer_idx not in config.target_layers:
+            return hidden
+
+        alpha = config.per_layer_alpha.get(layer_idx, config.alpha)
+
+        for vec in config.vectors:
+            d = vec.direction.astype(hidden.dtype)
+            if config.normalize:
+                d = d / mx.clip(mx.linalg.norm(d), a_min=1e-10, a_max=None)
+
+            scale = alpha * vec.default_alpha
+            steering = scale * d
+
+            if hidden.ndim == 3:
+                # (batch, seq_len, hidden_dim) — typical transformer output
+                if config.position == "last":
+                    # Create modified copy
+                    last_modified = hidden[:, -1, :] + steering
+                    hidden = mx.concatenate([hidden[:, :-1, :], mx.expand_dims(last_modified, 1)], axis=1)
+                elif config.position == "first":
+                    first_modified = hidden[:, 0, :] + steering
+                    hidden = mx.concatenate([mx.expand_dims(first_modified, 1), hidden[:, 1:, :]], axis=1)
+                else:  # "all"
+                    hidden = hidden + mx.expand_dims(mx.expand_dims(steering, 0), 0)
+            elif hidden.ndim == 2:
+                # (batch, hidden_dim) — e.g., linear layer output
+                hidden = hidden + mx.expand_dims(steering, 0)
+            else:
+                # Unsupported shape — add along last dim as best effort
+                hidden = hidden + steering
+
+        return hidden
+
     def remove(self):
-        """Remove all installed hooks."""
-        for handle in self._hooks:
-            handle.remove()
-        self._hooks.clear()
+        """Remove steering configuration."""
         self._active = False
+        self._config = None
+        self._n_installed = 0
 
     @property
     def is_active(self) -> bool:
         return self._active
-
-    def _make_hook(
-        self,
-        vectors: list[SteeringVector],
-        alpha: float,
-        position: str,
-        normalize: bool,
-    ):
-        """Create a forward hook that applies steering vectors."""
-        def hook(module, input, output):
-            # output is typically (hidden_states, ...) or just hidden_states
-            if isinstance(output, tuple):
-                hidden = output[0]
-                rest = output[1:]
-            else:
-                hidden = output
-                rest = None
-
-            for vec in vectors:
-                d = vec.direction.to(hidden.device, hidden.dtype)
-                if normalize:
-                    d = d / d.norm().clamp(min=1e-10)
-
-                scale = alpha * vec.default_alpha
-                steering = scale * d
-
-                if hidden.ndim == 3:
-                    # (batch, seq_len, hidden_dim) — typical transformer output
-                    if position == "last":
-                        hidden = hidden.clone()
-                        hidden[:, -1, :] = hidden[:, -1, :] + steering
-                    elif position == "first":
-                        hidden = hidden.clone()
-                        hidden[:, 0, :] = hidden[:, 0, :] + steering
-                    else:  # "all"
-                        hidden = hidden + steering.unsqueeze(0).unsqueeze(0)
-                elif hidden.ndim == 2:
-                    # (batch, hidden_dim) — e.g., linear layer output
-                    hidden = hidden + steering.unsqueeze(0)
-                else:
-                    # Unsupported shape — add along last dim as best effort
-                    hidden = hidden + steering
-
-            if rest is not None:
-                return (hidden,) + rest
-            return hidden
-
-        return hook
 
     @staticmethod
     def _find_layer_modules(model: nn.Module) -> list[nn.Module]:

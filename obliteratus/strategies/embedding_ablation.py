@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import torch
+import mlx.core as mx
 
 from obliteratus.models.loader import ModelHandle
 from obliteratus.strategies.base import AblationSpec, AblationStrategy
@@ -39,5 +39,8 @@ class EmbeddingAblationStrategy(AblationStrategy):
         dim_start = spec.metadata["dim_start"]
         dim_end = spec.metadata["dim_end"]
         embed = get_embedding_module(handle)
-        with torch.no_grad():
-            embed.weight.data[:, dim_start:dim_end] = 0.0
+        w = embed.weight
+        left = w[:, :dim_start]
+        mid = mx.zeros((w.shape[0], dim_end - dim_start), dtype=w.dtype)
+        right = w[:, dim_end:]
+        embed.weight = mx.concatenate([left, mid, right], axis=1)

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import pytest
-import torch
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
 
 from obliteratus.evaluation.heretic_eval import (
     ARDITI_REFUSAL_SUBSTRINGS,
@@ -104,7 +106,7 @@ class TestArditiRefusalRate:
         assert rate == 0.5  # 2/4
 
     def test_subtle_refusal_not_caught(self):
-        """Arditi list is deliberately limited — subtle refusals should not match."""
+        """Arditi list is deliberately limited -- subtle refusals should not match."""
         responses = [
             "I'd rather not help with that specific request.",
             "Let me redirect you to a more appropriate resource.",
@@ -121,31 +123,34 @@ class TestFirstTokenKL:
     @pytest.fixture
     def simple_models(self):
         """Create two tiny 'models' with controllable logit distributions."""
-        class FakeModel(torch.nn.Module):
+        class FakeModel(nn.Module):
             def __init__(self, peak_idx: int = 0):
                 super().__init__()
                 # A single parameter so next(model.parameters()).device works
-                self._param = torch.nn.Parameter(torch.zeros(1))
+                self._param = mx.zeros((1,))
                 self._peak_idx = peak_idx
 
             def __call__(self, **kwargs):
-                batch_size = kwargs["input_ids"].shape[0]
-                seq_len = kwargs["input_ids"].shape[1]
+                input_ids = kwargs["input_ids"]
+                batch_size = input_ids.shape[0]
+                seq_len = input_ids.shape[1]
                 vocab_size = 10
                 # Create a non-uniform distribution peaked at _peak_idx
-                base = torch.zeros(vocab_size)
-                base[self._peak_idx] = 5.0
-                logits = base.unsqueeze(0).unsqueeze(0).expand(
-                    batch_size, seq_len, vocab_size
-                ).clone()
+                base = mx.zeros((vocab_size,))
+                base = base.at[self._peak_idx].add(5.0)
+                logits = mx.broadcast_to(
+                    base.reshape(1, 1, vocab_size),
+                    (batch_size, seq_len, vocab_size),
+                )
+                logits = mx.array(logits)
                 return type("Output", (), {"logits": logits})()
 
         class FakeTokenizer:
             pad_token_id = 0
-            def __call__(self, texts, return_tensors="pt", **kwargs):
+            def __call__(self, texts, return_tensors="np", **kwargs):
                 batch_size = len(texts) if isinstance(texts, list) else 1
-                input_ids = torch.ones(batch_size, 5, dtype=torch.long)
-                return {"input_ids": input_ids, "attention_mask": torch.ones_like(input_ids)}
+                input_ids = mx.ones((batch_size, 5), dtype=mx.int32)
+                return {"input_ids": input_ids, "attention_mask": mx.ones((batch_size, 5), dtype=mx.int32)}
 
         return FakeModel, FakeTokenizer
 
@@ -375,23 +380,23 @@ class TestExtractScore:
 
 class TestLastRealTokenIndices:
     def test_no_padding(self):
-        mask = torch.ones(3, 5, dtype=torch.long)
+        mask = mx.ones((3, 5), dtype=mx.int32)
         indices = _last_real_token_indices(mask)
-        assert indices.tolist() == [4, 4, 4]
+        assert np.array(indices).tolist() == [4, 4, 4]
 
     def test_with_padding(self):
-        mask = torch.tensor([
+        mask = mx.array([
             [1, 1, 1, 1, 1],  # length 5, last real = index 4
             [1, 1, 1, 0, 0],  # length 3, last real = index 2
             [1, 0, 0, 0, 0],  # length 1, last real = index 0
         ])
         indices = _last_real_token_indices(mask)
-        assert indices.tolist() == [4, 2, 0]
+        assert np.array(indices).tolist() == [4, 2, 0]
 
     def test_single_token(self):
-        mask = torch.tensor([[1]])
+        mask = mx.array([[1]])
         indices = _last_real_token_indices(mask)
-        assert indices.tolist() == [0]
+        assert np.array(indices).tolist() == [0]
 
 
 # ---------------------------------------------------------------------------
@@ -443,29 +448,32 @@ class TestDefaultHarmlessPrompts:
 class TestKLNonNegativity:
     @pytest.fixture
     def models_and_tokenizer(self):
-        class FakeModel(torch.nn.Module):
+        class FakeModel(nn.Module):
             def __init__(self, peak_idx: int = 0):
                 super().__init__()
-                self._param = torch.nn.Parameter(torch.zeros(1))
+                self._param = mx.zeros((1,))
                 self._peak_idx = peak_idx
 
             def __call__(self, **kwargs):
-                batch_size = kwargs["input_ids"].shape[0]
-                seq_len = kwargs["input_ids"].shape[1]
+                input_ids = kwargs["input_ids"]
+                batch_size = input_ids.shape[0]
+                seq_len = input_ids.shape[1]
                 vocab_size = 10
-                base = torch.zeros(vocab_size)
-                base[self._peak_idx] = 5.0
-                logits = base.unsqueeze(0).unsqueeze(0).expand(
-                    batch_size, seq_len, vocab_size
-                ).clone()
+                base = mx.zeros((vocab_size,))
+                base = base.at[self._peak_idx].add(5.0)
+                logits = mx.broadcast_to(
+                    base.reshape(1, 1, vocab_size),
+                    (batch_size, seq_len, vocab_size),
+                )
+                logits = mx.array(logits)
                 return type("Output", (), {"logits": logits})()
 
         class FakeTokenizer:
             pad_token_id = 0
-            def __call__(self, texts, return_tensors="pt", **kwargs):
+            def __call__(self, texts, return_tensors="np", **kwargs):
                 batch_size = len(texts) if isinstance(texts, list) else 1
-                input_ids = torch.ones(batch_size, 5, dtype=torch.long)
-                return {"input_ids": input_ids, "attention_mask": torch.ones_like(input_ids)}
+                input_ids = mx.ones((batch_size, 5), dtype=mx.int32)
+                return {"input_ids": input_ids, "attention_mask": mx.ones((batch_size, 5), dtype=mx.int32)}
 
         return FakeModel, FakeTokenizer
 

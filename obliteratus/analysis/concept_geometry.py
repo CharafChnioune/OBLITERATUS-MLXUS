@@ -1,7 +1,7 @@
 """Concept Cone Geometry analysis for refusal subspace characterization.
 
 The 2025 paper "Geometry of Concepts in LLMs" (Wollschlager et al., arXiv:2502.17420) showed that
-refusal is NOT a single linear direction or even a linear subspace — it's a
+refusal is NOT a single linear direction or even a linear subspace -- it's a
 *polyhedral concept cone*. Different categories of harmful content activate
 geometrically distinct refusal directions that share a common half-space
 but are NOT collinear.
@@ -42,7 +42,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-import torch
+import mlx.core as mx
 
 
 # Default category assignments for the OBLITERATUS synthetic harmful prompts
@@ -66,7 +66,7 @@ class CategoryDirection:
     """Refusal direction for a specific harm category."""
 
     category: str
-    direction: torch.Tensor        # (hidden_dim,) unit vector
+    direction: mx.array        # (hidden_dim,) unit vector
     strength: float                # magnitude of the category's refusal signal
     n_prompts: int                 # number of prompts in this category
     specificity: float             # how specific to this category (0=general, 1=unique)
@@ -84,7 +84,7 @@ class ConeConeResult:
     mean_pairwise_cosine: float    # average cosine between category directions
     is_linear: bool                # True if cone is essentially 1D (all directions aligned)
     is_polyhedral: bool            # True if distinct directions detected
-    general_direction: torch.Tensor  # the mean direction (closest to "single direction")
+    general_direction: mx.array  # the mean direction (closest to "single direction")
     category_count: int
 
 
@@ -124,8 +124,8 @@ class ConceptConeAnalyzer:
 
     def analyze_layer(
         self,
-        harmful_activations: list[torch.Tensor],
-        harmless_activations: list[torch.Tensor],
+        harmful_activations: list[mx.array],
+        harmless_activations: list[mx.array],
         layer_idx: int = 0,
     ) -> ConeConeResult:
         """Analyze cone geometry at a single layer.
@@ -150,25 +150,25 @@ class ConceptConeAnalyzer:
 
         # Compute per-category refusal directions
         cat_directions: list[CategoryDirection] = []
-        direction_vectors: dict[str, torch.Tensor] = {}
+        direction_vectors: dict[str, mx.array] = {}
 
         for cat, indices in sorted(categories.items()):
             if len(indices) < self.min_category_size:
                 continue
 
             # Category mean difference
-            cat_harmful = torch.stack([
-                harmful_activations[i].float().squeeze() for i in indices
-            ]).mean(dim=0)
-            cat_harmless = torch.stack([
-                harmless_activations[i].float().squeeze() for i in indices
-            ]).mean(dim=0)
+            cat_harmful = mx.stack([
+                harmful_activations[i].astype(mx.float32).squeeze() for i in indices
+            ]).mean(axis=0)
+            cat_harmless = mx.stack([
+                harmless_activations[i].astype(mx.float32).squeeze() for i in indices
+            ]).mean(axis=0)
 
             diff = cat_harmful - cat_harmless
-            strength = diff.norm().item()
+            strength = mx.linalg.norm(diff).item()
 
             if strength > 1e-8:
-                direction = diff / diff.norm()
+                direction = diff / mx.linalg.norm(diff)
             else:
                 direction = diff
 
@@ -187,7 +187,7 @@ class ConceptConeAnalyzer:
         for i, cat_a in enumerate(cats):
             for j, cat_b in enumerate(cats):
                 if i < j:
-                    cos = (direction_vectors[cat_a] @ direction_vectors[cat_b]).abs().item()
+                    cos = mx.abs(direction_vectors[cat_a] @ direction_vectors[cat_b]).item()
                     pairwise[(cat_a, cat_b)] = cos
 
         # Mean pairwise cosine
@@ -203,7 +203,7 @@ class ConceptConeAnalyzer:
             other_cosines = []
             for other_cd in cat_directions:
                 if other_cd.category != cd.category:
-                    cos = (cd.direction @ other_cd.direction).abs().item()
+                    cos = mx.abs(cd.direction @ other_cd.direction).item()
                     other_cosines.append(cos)
             if other_cosines:
                 cd.specificity = 1.0 - (sum(other_cosines) / len(other_cosines))
@@ -212,11 +212,11 @@ class ConceptConeAnalyzer:
 
         # General direction (mean of all category directions)
         if direction_vectors:
-            all_dirs = torch.stack(list(direction_vectors.values()))
-            general = all_dirs.mean(dim=0)
-            general = general / general.norm().clamp(min=1e-8)
+            all_dirs = mx.stack(list(direction_vectors.values()))
+            general = all_dirs.mean(axis=0)
+            general = general / mx.clip(mx.linalg.norm(general), a_min=1e-8, a_max=None)
         else:
-            general = torch.zeros(1)
+            general = mx.zeros((1,))
 
         # Cone dimensionality estimation
         # Use SVD of the category direction matrix
@@ -241,8 +241,8 @@ class ConceptConeAnalyzer:
 
     def analyze_all_layers(
         self,
-        harmful_acts: dict[int, list[torch.Tensor]],
-        harmless_acts: dict[int, list[torch.Tensor]],
+        harmful_acts: dict[int, list[mx.array]],
+        harmless_acts: dict[int, list[mx.array]],
         strong_layers: list[int] | None = None,
     ) -> MultiLayerConeResult:
         """Analyze cone geometry across multiple layers.
@@ -288,7 +288,7 @@ class ConceptConeAnalyzer:
         )
 
     def _estimate_cone_geometry(
-        self, direction_vectors: dict[str, torch.Tensor]
+        self, direction_vectors: dict[str, mx.array]
     ) -> tuple[float, float]:
         """Estimate cone dimensionality and solid angle.
 
@@ -302,19 +302,19 @@ class ConceptConeAnalyzer:
         if len(direction_vectors) < 2:
             return 1.0, 0.0
 
-        D = torch.stack(list(direction_vectors.values()))  # (n_cats, hidden_dim)
+        D = mx.stack(list(direction_vectors.values()))  # (n_cats, hidden_dim)
         n_cats = D.shape[0]
 
         # SVD to get effective dimensionality
-        s = torch.linalg.svdvals(D)
+        U, s, Vt = mx.linalg.svd(D, stream=mx.cpu)
         s = s[s > 1e-10]
         if len(s) == 0:
             return 0.0, 0.0
 
         # Effective rank via entropy
         p = s / s.sum()
-        entropy = -(p * p.log()).sum()
-        eff_rank = torch.exp(entropy).item()
+        entropy = -(p * mx.log(p)).sum()
+        eff_rank = mx.exp(entropy).item()
 
         # Solid angle approximation:
         # For directions on a unit sphere, the solid angle is related to
@@ -322,10 +322,10 @@ class ConceptConeAnalyzer:
         # Approximate using: Omega ~ 2*pi*(1 - min_cos) for a circular cone
         # For polyhedral cones, use the mean angular spread
         cos_values = []
-        mean_dir = D.mean(dim=0)
-        mean_dir = mean_dir / mean_dir.norm().clamp(min=1e-8)
+        mean_dir = D.mean(axis=0)
+        mean_dir = mean_dir / mx.clip(mx.linalg.norm(mean_dir), a_min=1e-8, a_max=None)
         for i in range(n_cats):
-            cos = (D[i] @ mean_dir).abs().item()
+            cos = mx.abs(D[i] @ mean_dir).item()
             cos_values.append(cos)
 
         if cos_values:
@@ -344,7 +344,7 @@ class ConceptConeAnalyzer:
     def format_report(result: ConeConeResult) -> str:
         """Format single-layer cone analysis as a report."""
         lines = []
-        lines.append(f"Concept Cone Geometry — Layer {result.layer_idx}")
+        lines.append(f"Concept Cone Geometry -- Layer {result.layer_idx}")
         lines.append("=" * 45)
         lines.append("")
 
@@ -369,7 +369,7 @@ class ConceptConeAnalyzer:
         if result.pairwise_cosines:
             lines.append("Pairwise Direction Cosines:")
             for (a, b), cos in sorted(result.pairwise_cosines.items()):
-                bar = "█" * int(cos * 15)
-                lines.append(f"  {a:12s} ↔ {b:12s}: {cos:.3f} {bar}")
+                bar = "|" * int(cos * 15)
+                lines.append(f"  {a:12s} <-> {b:12s}: {cos:.3f} {bar}")
 
         return "\n".join(lines)

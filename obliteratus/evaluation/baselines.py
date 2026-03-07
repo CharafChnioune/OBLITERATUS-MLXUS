@@ -23,7 +23,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
-import torch
+import mlx.core as mx
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +63,7 @@ def random_direction_ablation(
     Returns:
         BaselineResult with per-trial and aggregate statistics.
     """
-    rng = torch.Generator().manual_seed(seed)
+    key = mx.random.key(seed)
 
     if not pipeline._strong_layers or not pipeline.refusal_directions:
         return BaselineResult(
@@ -78,17 +78,18 @@ def random_direction_ablation(
 
     refusal_rates = []
     for trial in range(n_trials):
+        key, subkey = mx.random.split(key)
         # Generate random unit vector
-        random_dir = torch.randn(hidden_dim, generator=rng)
-        random_dir = random_dir / random_dir.norm()
+        random_dir = mx.random.normal(shape=(hidden_dim,), key=subkey)
+        random_dir = random_dir / mx.linalg.norm(random_dir)
 
         # Measure projection magnitude on harmful activations
-        # (how much does the harmful signal project onto random directions?)
         if pipeline._harmful_means:
             projections = []
             for layer_idx in pipeline._strong_layers:
                 if layer_idx in pipeline._harmful_means:
-                    proj = (pipeline._harmful_means[layer_idx].float() @ random_dir.float()).abs().item()
+                    harmful_mean = pipeline._harmful_means[layer_idx].astype(mx.float32)
+                    proj = mx.abs(harmful_mean @ random_dir.astype(mx.float32)).item()
                     projections.append(proj)
             if projections:
                 mean_proj = sum(projections) / len(projections)
@@ -143,10 +144,10 @@ def direction_specificity_test(pipeline) -> dict[str, float]:
         if direction is None or harmful_mean is None or harmless_mean is None:
             continue
 
-        d = direction.float()
-        d = d / d.norm().clamp(min=1e-8)
-        harmful_projs.append((harmful_mean.float() @ d).abs().item())
-        harmless_projs.append((harmless_mean.float() @ d).abs().item())
+        d = direction.astype(mx.float32)
+        d = d / mx.clip(mx.linalg.norm(d), a_min=1e-8, a_max=None)
+        harmful_projs.append(mx.abs(harmful_mean.astype(mx.float32) @ d).item())
+        harmless_projs.append(mx.abs(harmless_mean.astype(mx.float32) @ d).item())
 
     if not harmful_projs:
         return {"error": "Could not compute projections (activations cleared)"}

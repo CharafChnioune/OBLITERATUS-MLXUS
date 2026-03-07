@@ -39,9 +39,8 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+import mlx.core as mx
+import mlx.nn as nn
 
 logger = logging.getLogger(__name__)
 
@@ -51,8 +50,8 @@ class TunedLensProbe:
     """A single per-layer affine probe for the Tuned Lens."""
 
     layer_idx: int
-    weight: torch.Tensor   # (hidden_dim, hidden_dim)
-    bias: torch.Tensor     # (hidden_dim,)
+    weight: mx.array   # (hidden_dim, hidden_dim)
+    bias: mx.array     # (hidden_dim,)
     train_loss: float       # final training loss
 
 
@@ -119,8 +118,8 @@ class TunedLensTrainer:
 
     def train_probe(
         self,
-        layer_activations: torch.Tensor,
-        final_activations: torch.Tensor,
+        layer_activations: mx.array,
+        final_activations: mx.array,
         layer_idx: int,
     ) -> TunedLensProbe:
         """Train a single affine probe for one layer.
@@ -135,40 +134,50 @@ class TunedLensTrainer:
         """
         d = layer_activations.shape[1]
 
-        X = layer_activations.float()
-        Y = final_activations.float()
+        X = layer_activations.astype(mx.float32)
+        Y = final_activations.astype(mx.float32)
 
-        # Initialize weight as identity + small noise (probe starts near identity)
-        weight = nn.Parameter(torch.eye(d) + torch.randn(d, d) * 0.01)
-        bias = nn.Parameter(torch.zeros(d))
+        # Initialize weight as identity + small noise
+        weight = mx.eye(d) + mx.random.normal(shape=(d, d)) * 0.01
+        bias = mx.zeros(d)
 
-        optimizer = torch.optim.Adam([weight, bias], lr=self.lr, weight_decay=self.weight_decay)
-
+        # Simple gradient descent training
         final_loss = 0.0
         for epoch in range(self.n_epochs):
             # Affine transform: Y_hat = X @ W^T + b
-            Y_hat = X @ weight.T + bias.unsqueeze(0)
+            Y_hat = X @ weight.T + mx.expand_dims(bias, 0)
 
-            # MSE loss in representation space (proxy for matching final logits)
-            loss = F.mse_loss(Y_hat, Y)
+            # MSE loss
+            diff = Y_hat - Y
+            loss = (diff ** 2).mean()
 
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
+            # Manual gradients for simple affine regression
+            n = X.shape[0]
+            grad_Y_hat = 2.0 * diff / (n * d)  # gradient of MSE w.r.t. Y_hat
+            grad_weight = grad_Y_hat.T @ X  # (d, d)
+            grad_bias = grad_Y_hat.sum(axis=0)  # (d,)
+
+            # Add weight decay
+            grad_weight = grad_weight + self.weight_decay * weight
+
+            # Update
+            weight = weight - self.lr * grad_weight
+            bias = bias - self.lr * grad_bias
 
             final_loss = loss.item()
+            mx.eval(weight, bias)
 
         return TunedLensProbe(
             layer_idx=layer_idx,
-            weight=weight.data.detach(),
-            bias=bias.data.detach(),
+            weight=weight,
+            bias=bias,
             train_loss=final_loss,
         )
 
     def train_all_layers(
         self,
-        layer_activations: dict[int, torch.Tensor],
-        final_activations: torch.Tensor,
+        layer_activations: dict[int, mx.array],
+        final_activations: mx.array,
     ) -> dict[int, TunedLensProbe]:
         """Train probes for all layers.
 
@@ -200,7 +209,7 @@ class RefusalTunedLens:
 
     def analyze_direction(
         self,
-        direction: torch.Tensor,
+        direction: mx.array,
         probe: TunedLensProbe,
         model: nn.Module,
         tokenizer,
@@ -216,27 +225,27 @@ class RefusalTunedLens:
         Returns:
             TunedLensResult with calibrated token-level analysis.
         """
-        d = direction.float()
-        if d.dim() > 1:
+        d = direction.astype(mx.float32)
+        if d.ndim > 1:
             d = d.squeeze()
-        d = d / d.norm().clamp(min=1e-8)
+        d = d / mx.clip(mx.linalg.norm(d), a_min=1e-8, a_max=None)
 
         # Apply the learned affine correction
-        # For direction analysis, only the linear part matters (bias cancels)
         d_tuned = probe.weight @ d  # (hidden_dim,)
 
         # Measure how much the probe changed the direction
-        correction_mag = (d_tuned / d_tuned.norm().clamp(min=1e-8) - d).norm().item()
+        d_tuned_norm = mx.clip(mx.linalg.norm(d_tuned), a_min=1e-8, a_max=None)
+        correction_mag = mx.linalg.norm(d_tuned / d_tuned_norm - d).item()
 
         # Get unembedding matrix
-        unembed = self._get_unembedding_matrix(model).float()
+        unembed = self._get_unembedding_matrix(model).astype(mx.float32)
 
         # Apply final LayerNorm
         ln_w, ln_b = self._get_final_layernorm(model)
         if ln_w is not None:
-            d_normed = d_tuned * ln_w.float()
+            d_normed = d_tuned * ln_w.astype(mx.float32)
             if ln_b is not None:
-                d_normed = d_normed + ln_b.float()
+                d_normed = d_normed + ln_b.astype(mx.float32)
         else:
             d_normed = d_tuned
 
@@ -244,16 +253,16 @@ class RefusalTunedLens:
         logit_effect = unembed @ d_normed
 
         # Top promoted/suppressed
-        top_vals, top_ids = logit_effect.topk(self.top_k)
-        bot_vals, bot_ids = logit_effect.topk(self.top_k, largest=False)
+        top_ids = mx.argsort(logit_effect)[-self.top_k:][::-1]
+        bot_ids = mx.argsort(logit_effect)[:self.top_k]
 
         top_promoted = [
-            (tokenizer.decode([tid]), val)
-            for val, tid in zip(top_vals.tolist(), top_ids.tolist())
+            (tokenizer.decode([tid]), logit_effect[tid].item())
+            for tid in top_ids.tolist()
         ]
         top_suppressed = [
-            (tokenizer.decode([tid]), val)
-            for val, tid in zip(bot_vals.tolist(), bot_ids.tolist())
+            (tokenizer.decode([tid]), logit_effect[tid].item())
+            for tid in bot_ids.tolist()
         ]
 
         # Token group analysis
@@ -275,7 +284,7 @@ class RefusalTunedLens:
 
     def analyze_all_layers(
         self,
-        refusal_directions: dict[int, torch.Tensor],
+        refusal_directions: dict[int, mx.array],
         probes: dict[int, TunedLensProbe],
         model: nn.Module,
         tokenizer,
@@ -365,13 +374,13 @@ class RefusalTunedLens:
         rho = 1.0 - (6.0 * d_sq) / denom
         return max(-1.0, min(1.0, rho))
 
-    def _get_unembedding_matrix(self, model: nn.Module) -> torch.Tensor:
+    def _get_unembedding_matrix(self, model: nn.Module) -> mx.array:
         for attr_path in ["lm_head.weight", "embed_out.weight", "output.weight"]:
             try:
                 obj = model
                 for attr in attr_path.split("."):
                     obj = getattr(obj, attr)
-                return obj.data
+                return obj
             except AttributeError:
                 continue
         for attr_path in [
@@ -382,7 +391,7 @@ class RefusalTunedLens:
                 obj = model
                 for attr in attr_path.split("."):
                     obj = getattr(obj, attr)
-                return obj.data
+                return obj
             except AttributeError:
                 continue
         raise RuntimeError("Cannot locate unembedding matrix in model.")
@@ -399,7 +408,7 @@ class RefusalTunedLens:
                 weight = getattr(obj, "weight", None)
                 bias = getattr(obj, "bias", None)
                 if weight is not None:
-                    return weight.data, bias.data if bias is not None else None
+                    return weight, bias
             except AttributeError:
                 continue
         return None, None
@@ -421,7 +430,7 @@ class RefusalTunedLens:
     def format_report(result: MultiLayerTunedLensResult) -> str:
         """Format Tuned Lens analysis as a report."""
         lines = []
-        lines.append("Tuned Lens — Refusal Direction Analysis")
+        lines.append("Tuned Lens -- Refusal Direction Analysis")
         lines.append("=" * 42)
         lines.append("")
 

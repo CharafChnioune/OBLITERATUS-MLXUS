@@ -5,12 +5,12 @@ for all analysis components. Designed for both Jupyter notebook and
 CLI consumption.
 
 Visualizations:
-  1. Refusal Topology Map — layer-wise refusal strength heatmap
-  2. Cross-Layer Direction Flow — cosine similarity matrix + angular drift
-  3. Logit Lens Token Spectrum — promoted/suppressed token waterfall
-  4. Defense Profile Radar — spider chart of defense properties
-  5. Capability-Safety Pareto Frontier — benchmark vs. refusal rate tradeoff
-  6. Activation Probe Dashboard — per-layer elimination status
+  1. Refusal Topology Map -- layer-wise refusal strength heatmap
+  2. Cross-Layer Direction Flow -- cosine similarity matrix + angular drift
+  3. Logit Lens Token Spectrum -- promoted/suppressed token waterfall
+  4. Defense Profile Radar -- spider chart of defense properties
+  5. Capability-Safety Pareto Frontier -- benchmark vs. refusal rate tradeoff
+  6. Activation Probe Dashboard -- per-layer elimination status
 """
 
 from __future__ import annotations
@@ -23,7 +23,8 @@ import matplotlib
 matplotlib.use("Agg")  # Set once at import time; safe for server & notebook
 import matplotlib.pyplot as plt
 
-import torch
+import numpy as np
+import mlx.core as mx
 
 
 def _sanitize_label(text: str, max_len: int = 80) -> str:
@@ -44,10 +45,17 @@ def _sanitize_label(text: str, max_len: int = 80) -> str:
     return text
 
 
+def _to_numpy(x):
+    """Convert mx.array to numpy array for matplotlib."""
+    if isinstance(x, mx.array):
+        return np.array(x)
+    return x
+
+
 def plot_refusal_topology(
-    refusal_directions: dict[int, torch.Tensor],
-    harmful_means: dict[int, torch.Tensor],
-    harmless_means: dict[int, torch.Tensor],
+    refusal_directions: dict[int, mx.array],
+    harmful_means: dict[int, mx.array],
+    harmless_means: dict[int, mx.array],
     strong_layers: list[int],
     output_path: str | Path | None = None,
     title: str = "Refusal Topology Map",
@@ -62,13 +70,13 @@ def plot_refusal_topology(
     layers = sorted(refusal_directions.keys())
     strengths = []
     for idx in layers:
-        d = refusal_directions[idx].float()
-        if d.dim() > 1:
+        d = refusal_directions[idx].astype(mx.float32)
+        if d.ndim > 1:
             d = d.squeeze()
-        d = d / d.norm().clamp(min=1e-8)
+        d = d / mx.clip(mx.linalg.norm(d), a_min=1e-8, a_max=None)
         if idx in harmful_means and idx in harmless_means:
-            diff = (harmful_means[idx] - harmless_means[idx]).squeeze().float()
-            strengths.append((diff @ d).abs().item())
+            diff = (harmful_means[idx] - harmless_means[idx]).squeeze().astype(mx.float32)
+            strengths.append(mx.abs(diff @ d).item())
         else:
             strengths.append(0.0)
 
@@ -106,7 +114,7 @@ def plot_cross_layer_heatmap(
 ):
     """Visualize the pairwise cosine similarity matrix between layer refusal directions."""
     title = _sanitize_label(title)
-    matrix = cross_layer_result.cosine_matrix.numpy()
+    matrix = _to_numpy(cross_layer_result.cosine_matrix)
     indices = cross_layer_result.layer_indices
     n = len(indices)
 
@@ -121,7 +129,7 @@ def plot_cross_layer_heatmap(
     ax.set_title(title, fontsize=14, fontweight="bold")
 
     cbar = plt.colorbar(im, ax=ax, shrink=0.8)
-    cbar.set_label("Cosine Similarity (|cos θ|)", fontsize=10)
+    cbar.set_label("Cosine Similarity (|cos theta|)", fontsize=10)
 
     # Annotate if small enough
     if n <= 15:
@@ -194,7 +202,7 @@ def plot_logit_lens_spectrum(
         return None
 
     if title is None:
-        title = f"Logit Lens — Layer {result.layer_idx}"
+        title = f"Logit Lens -- Layer {result.layer_idx}"
     title = _sanitize_label(title)
 
     # Combine top promoted and suppressed
@@ -241,7 +249,6 @@ def plot_defense_radar(
 ):
     """Spider/radar chart of defense properties."""
     title = _sanitize_label(title)
-    import numpy as np
 
     categories = [
         "Distribution\n(1-Gini)",

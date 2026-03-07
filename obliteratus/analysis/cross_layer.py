@@ -30,16 +30,17 @@ References:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
-import torch
+import mlx.core as mx
 
 
 @dataclass
 class CrossLayerResult:
     """Result of cross-layer alignment analysis."""
 
-    cosine_matrix: torch.Tensor             # (n_layers, n_layers) pairwise cosines
+    cosine_matrix: mx.array             # (n_layers, n_layers) pairwise cosines
     layer_indices: list[int]                # which layers have refusal directions
     clusters: list[list[int]]               # groups of aligned layers
     angular_drift: list[float]              # cumulative angular drift per layer
@@ -66,7 +67,7 @@ class CrossLayerAlignmentAnalyzer:
 
     def analyze(
         self,
-        refusal_directions: dict[int, torch.Tensor],
+        refusal_directions: dict[int, mx.array],
         strong_layers: list[int] | None = None,
     ) -> CrossLayerResult:
         """Compute cross-layer alignment analysis.
@@ -87,7 +88,7 @@ class CrossLayerAlignmentAnalyzer:
 
         if not indices:
             return CrossLayerResult(
-                cosine_matrix=torch.zeros(0, 0),
+                cosine_matrix=mx.zeros((0, 0)),
                 layer_indices=[],
                 clusters=[],
                 angular_drift=[],
@@ -100,18 +101,18 @@ class CrossLayerAlignmentAnalyzer:
         # Stack all directions into a matrix
         directions = []
         for idx in indices:
-            d = refusal_directions[idx].float()
-            if d.dim() > 1:
+            d = refusal_directions[idx].astype(mx.float32)
+            if d.ndim > 1:
                 d = d.squeeze()
-            d = d / d.norm().clamp(min=1e-8)
+            d = d / mx.clip(mx.linalg.norm(d), a_min=1e-8, a_max=None)
             directions.append(d)
 
-        D = torch.stack(directions)  # (n_layers, hidden_dim)
+        D = mx.stack(directions)  # (n_layers, hidden_dim)
         n = len(indices)
 
         # Pairwise cosine similarity matrix (using absolute value since
         # direction sign is arbitrary in SVD)
-        cosine_matrix = (D @ D.T).abs()  # (n, n)
+        cosine_matrix = mx.abs(D @ D.T)  # (n, n)
 
         # Adjacent layer cosines (for layers in sorted order)
         adjacent_cosines = []
@@ -124,8 +125,8 @@ class CrossLayerAlignmentAnalyzer:
         angular_drift = [0.0]
         total_geodesic = 0.0
         for i in range(n - 1):
-            cos_val = cosine_matrix[i, i + 1].clamp(max=1.0).item()
-            angle = torch.acos(torch.tensor(cos_val)).item()
+            cos_val = mx.clip(cosine_matrix[i, i + 1], a_min=None, a_max=1.0).item()
+            angle = math.acos(cos_val)
             total_geodesic += angle
             angular_drift.append(total_geodesic)
 
@@ -134,7 +135,7 @@ class CrossLayerAlignmentAnalyzer:
         # 0.0 = all layers use orthogonal directions (no persistence)
         # Computed as mean off-diagonal cosine similarity
         if n > 1:
-            mask = ~torch.eye(n, dtype=torch.bool)
+            mask = ~mx.eye(n).astype(mx.bool_)
             persistence = cosine_matrix[mask].mean().item()
         else:
             persistence = 1.0
@@ -154,7 +155,7 @@ class CrossLayerAlignmentAnalyzer:
         )
 
     def _find_clusters(
-        self, cosine_matrix: torch.Tensor, indices: list[int]
+        self, cosine_matrix: mx.array, indices: list[int]
     ) -> list[list[int]]:
         """Find clusters of layers with similar refusal directions.
 
@@ -224,7 +225,7 @@ class CrossLayerAlignmentAnalyzer:
             zip(result.layer_indices, result.angular_drift)
         ):
             bar_len = int(drift / max(result.total_geodesic_distance, 0.01) * 20)
-            lines.append(f"  layer {idx:3d}: {drift:.3f} rad {'▓' * bar_len}")
+            lines.append(f"  layer {idx:3d}: {drift:.3f} rad {'|' * bar_len}")
         lines.append("")
 
         # Cosine matrix (abbreviated for large models)

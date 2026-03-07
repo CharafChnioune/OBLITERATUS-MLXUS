@@ -1,8 +1,8 @@
-"""Utilities for navigating different HF model architectures."""
+"""Utilities for navigating different model architectures (MLX)."""
 
 from __future__ import annotations
 
-import torch.nn as nn
+import mlx.nn as nn
 
 from obliteratus.models.loader import ModelHandle
 
@@ -113,7 +113,6 @@ _FFN_ATTR: dict[str, str] = {
     "minicpm3": "mlp",
     "internlm3": "mlp",
     "falcon": "mlp",
-    # OPT: fc1/fc2 live directly on the layer — handled by _FLAT_FFN_ARCHS
     "bloom": "mlp",
     "mpt": "ffn",
     "stablelm": "mlp",
@@ -152,34 +151,17 @@ def _resolve_attr(obj, dotted_path: str):
     return obj
 
 
-def get_layer_modules(handle: ModelHandle) -> nn.ModuleList:
-    """Return the nn.ModuleList of transformer layers for this model."""
-    arch = handle.architecture
-    if arch in _LAYER_ATTR_PATHS:
-        obj = handle.model
-        for attr in _LAYER_ATTR_PATHS[arch]:
-            obj = getattr(obj, attr)
-        return obj
+def get_layer_modules(handle: ModelHandle) -> list:
+    """Return the list of transformer layers for this model.
 
-    # Fallback: walk the model looking for a ModuleList with the right length.
-    # If num_layers is known, match exactly; otherwise find the largest ModuleList
-    # (which is almost always the transformer layer stack).
-    best = None
-    for module in handle.model.modules():
-        if isinstance(module, nn.ModuleList) and len(module) > 1:
-            if handle.num_layers and len(module) == handle.num_layers:
-                return module
-            if best is None or len(module) > len(best):
-                best = module
-    if best is not None:
-        return best
-    raise RuntimeError(
-        f"Cannot locate transformer layers for architecture {arch!r}. "
-        f"Supported: {sorted(_LAYER_ATTR_PATHS)}"
-    )
+    Delegates to handle.get_layers() which uses the auto-detected
+    model paths from loader.py, ensuring correct resolution for all
+    architectures including VLM wrappers.
+    """
+    return handle.get_layers()
 
 
-def get_attention_module(layer_module: nn.Module, architecture: str) -> nn.Module:
+def get_attention_module(layer_module, architecture: str):
     """Return the attention sub-module inside a single transformer layer.
 
     For hybrid architectures (e.g. Qwen3.5 with GatedDeltaNet), tries
@@ -197,7 +179,7 @@ def get_attention_module(layer_module: nn.Module, architecture: str) -> nn.Modul
         raise
 
 
-def get_ffn_module(layer_module: nn.Module, architecture: str) -> nn.Module:
+def get_ffn_module(layer_module, architecture: str):
     """Return the FFN/MLP sub-module inside a single transformer layer.
 
     For architectures with flat FFN layout (e.g. OPT where fc1/fc2 are
@@ -209,26 +191,10 @@ def get_ffn_module(layer_module: nn.Module, architecture: str) -> nn.Module:
     return _resolve_attr(layer_module, attr_path)
 
 
-def get_embedding_module(handle: ModelHandle) -> nn.Embedding:
-    """Return the token embedding module."""
-    model = handle.model
-    # Try common paths
-    for path in [
-        "transformer.wte",
-        "model.embed_tokens",
-        "gpt_neox.embed_in",
-        "model.decoder.embed_tokens",
-        "transformer.word_embeddings",
-    ]:
-        try:
-            emb = _resolve_attr(model, path)
-            if isinstance(emb, nn.Embedding):
-                return emb
-        except AttributeError:
-            continue
+def get_embedding_module(handle: ModelHandle):
+    """Return the token embedding module.
 
-    # Fallback: find first Embedding
-    for module in model.modules():
-        if isinstance(module, nn.Embedding):
-            return module
-    raise RuntimeError("Cannot locate embedding module.")
+    Delegates to handle.get_embed() which uses the auto-detected
+    model paths from loader.py.
+    """
+    return handle.get_embed()

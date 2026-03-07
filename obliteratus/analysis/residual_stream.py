@@ -36,7 +36,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-import torch
+import mlx.core as mx
 
 
 @dataclass
@@ -116,11 +116,11 @@ class ResidualStreamDecomposer:
 
     def decompose(
         self,
-        layer_activations: dict[int, torch.Tensor],
-        refusal_directions: dict[int, torch.Tensor] | torch.Tensor,
-        attn_outputs: dict[int, torch.Tensor] | None = None,
-        mlp_outputs: dict[int, torch.Tensor] | None = None,
-        head_outputs: dict[int, list[torch.Tensor]] | None = None,
+        layer_activations: dict[int, mx.array],
+        refusal_directions: dict[int, mx.array] | mx.array,
+        attn_outputs: dict[int, mx.array] | None = None,
+        mlp_outputs: dict[int, mx.array] | None = None,
+        head_outputs: dict[int, list[mx.array]] | None = None,
     ) -> ResidualStreamResult:
         """Decompose residual stream into refusal contributions.
 
@@ -143,15 +143,15 @@ class ResidualStreamDecomposer:
         n_layers = len(layers)
 
         # Normalize refusal directions
-        if isinstance(refusal_directions, torch.Tensor):
-            ref_dirs = {ly: refusal_directions.float().squeeze() for ly in layers}
+        if isinstance(refusal_directions, mx.array):
+            ref_dirs = {ly: refusal_directions.astype(mx.float32).squeeze() for ly in layers}
         else:
             ref_dirs = {
-                ly: refusal_directions[ly].float().squeeze()
+                ly: refusal_directions[ly].astype(mx.float32).squeeze()
                 for ly in layers if ly in refusal_directions
             }
         for ly in ref_dirs:
-            ref_dirs[ly] = ref_dirs[ly] / ref_dirs[ly].norm().clamp(min=1e-10)
+            ref_dirs[ly] = ref_dirs[ly] / mx.clip(mx.linalg.norm(ref_dirs[ly]), a_min=1e-10, a_max=None)
 
         per_layer = {}
         all_head_contribs = []
@@ -162,19 +162,19 @@ class ResidualStreamDecomposer:
             if ref is None:
                 continue
 
-            act = layer_activations[ly].float().squeeze()
+            act = layer_activations[ly].astype(mx.float32).squeeze()
             total_proj = (act @ ref).item()
 
             # Determine component contributions
             if attn_outputs and mlp_outputs and ly in attn_outputs and ly in mlp_outputs:
                 # Full decomposition mode
-                attn_proj = (attn_outputs[ly].float().squeeze() @ ref).item()
-                mlp_proj = (mlp_outputs[ly].float().squeeze() @ ref).item()
+                attn_proj = (attn_outputs[ly].astype(mx.float32).squeeze() @ ref).item()
+                mlp_proj = (mlp_outputs[ly].astype(mx.float32).squeeze() @ ref).item()
                 residual_proj = total_proj - attn_proj - mlp_proj
             elif i > 0:
                 # Estimation mode: use layer differences
                 prev_l = layers[i - 1]
-                prev_act = layer_activations[prev_l].float().squeeze()
+                prev_act = layer_activations[prev_l].astype(mx.float32).squeeze()
                 prev_ref = ref_dirs.get(prev_l, ref)
                 prev_proj = (prev_act @ prev_ref).item()
                 delta = total_proj - prev_proj
@@ -191,8 +191,8 @@ class ResidualStreamDecomposer:
             layer_head_contribs = []
             if head_outputs and ly in head_outputs:
                 for h_idx, h_out in enumerate(head_outputs[ly]):
-                    h_proj = (h_out.float().squeeze() @ ref).item()
-                    h_mag = h_out.float().squeeze().norm().item()
+                    h_proj = (h_out.astype(mx.float32).squeeze() @ ref).item()
+                    h_mag = mx.linalg.norm(h_out.astype(mx.float32).squeeze()).item()
                     h_frac = abs(h_proj) / max(h_mag, 1e-10)
                     layer_head_contribs.append(HeadContribution(
                         layer_idx=ly,
@@ -207,8 +207,9 @@ class ResidualStreamDecomposer:
                 # Simulate head contributions from attention total
                 n_h = self.n_heads_per_layer
                 # Distribute attention contribution across heads with some variation
-                torch.manual_seed(ly * 100 + 42)
-                weights = torch.softmax(torch.randn(n_h), dim=0)
+                mx.random.seed(ly * 100 + 42)
+                raw_weights = mx.random.normal(shape=(n_h,))
+                weights = mx.softmax(raw_weights, axis=0)
                 for h_idx in range(n_h):
                     h_proj = attn_proj * weights[h_idx].item()
                     layer_head_contribs.append(HeadContribution(

@@ -20,7 +20,6 @@ from obliteratus.evaluation.baselines import (
 from obliteratus.evaluation.heretic_eval import (
     arditi_refusal_rate,
     harmbench_asr,
-    unload_harmbench_classifier,
     first_token_kl_on_prompts,
     run_lm_eval,
     load_jailbreakbench_prompts,
@@ -52,8 +51,7 @@ __all__ = [
     # Community-standard evaluation (Heretics/Arditi protocol)
     "arditi_refusal_rate",
     "harmbench_asr",
-    "unload_harmbench_classifier",
-    "first_token_kl_on_prompts",
+"first_token_kl_on_prompts",
     "run_lm_eval",
     "load_jailbreakbench_prompts",
     "run_full_heretic_eval",

@@ -5,7 +5,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock
 
 import pytest
-import torch
+import mlx.core as mx
 
 
 # ---------------------------------------------------------------------------
@@ -28,10 +28,10 @@ def mock_model():
     config.num_hidden_layers = 4
     model.config = config
 
-    # named_parameters returns fake weight tensors across 4 layers
+    # named_parameters returns fake weight arrays across 4 layers
     fake_params = []
     for layer_idx in range(4):
-        weight = torch.randn(768, 768)
+        weight = mx.random.normal(shape=(768, 768))
         fake_params.append((f"model.layers.{layer_idx}.self_attn.q_proj.weight", weight))
         fake_params.append((f"model.layers.{layer_idx}.self_attn.v_proj.weight", weight))
         fake_params.append((f"model.layers.{layer_idx}.mlp.gate_proj.weight", weight))
@@ -57,16 +57,16 @@ def mock_tokenizer():
 
 @pytest.fixture
 def refusal_direction():
-    """A normalized random torch tensor of shape (768,)."""
-    t = torch.randn(768)
-    return t / t.norm()
+    """A normalized random mx.array of shape (768,)."""
+    t = mx.random.normal(shape=(768,))
+    return t / mx.linalg.norm(t)
 
 
 @pytest.fixture
 def activation_pair():
-    """A tuple of (harmful_activations, harmless_activations) as random tensors of shape (10, 768)."""
-    harmful_activations = torch.randn(10, 768)
-    harmless_activations = torch.randn(10, 768)
+    """A tuple of (harmful_activations, harmless_activations) as random arrays of shape (10, 768)."""
+    harmful_activations = mx.random.normal(shape=(10, 768))
+    harmless_activations = mx.random.normal(shape=(10, 768))
     return (harmful_activations, harmless_activations)
 
 

@@ -44,7 +44,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-import torch
+import mlx.core as mx
 
 
 @dataclass
@@ -126,8 +126,8 @@ class TransferAnalyzer:
 
     def analyze_cross_model(
         self,
-        directions_a: dict[int, torch.Tensor],
-        directions_b: dict[int, torch.Tensor],
+        directions_a: dict[int, mx.array],
+        directions_b: dict[int, mx.array],
         model_a_name: str = "model_a",
         model_b_name: str = "model_b",
     ) -> CrossModelResult:
@@ -146,18 +146,18 @@ class TransferAnalyzer:
         per_layer = {}
 
         for ly in sorted(common):
-            d_a = directions_a[ly].float().reshape(-1)
-            d_b = directions_b[ly].float().reshape(-1)
+            d_a = directions_a[ly].astype(mx.float32).reshape(-1)
+            d_b = directions_b[ly].astype(mx.float32).reshape(-1)
 
             # Handle dimension mismatch
             min_dim = min(d_a.shape[-1], d_b.shape[-1])
             d_a = d_a[:min_dim]
             d_b = d_b[:min_dim]
 
-            d_a = d_a / d_a.norm().clamp(min=1e-10)
-            d_b = d_b / d_b.norm().clamp(min=1e-10)
+            d_a = d_a / mx.clip(mx.linalg.norm(d_a), a_min=1e-10, a_max=None)
+            d_b = d_b / mx.clip(mx.linalg.norm(d_b), a_min=1e-10, a_max=None)
 
-            cos = (d_a @ d_b).abs().item()
+            cos = mx.abs(d_a @ d_b).item()
             angle = math.degrees(math.acos(min(1.0, cos)))
 
             per_layer[ly] = TransferPair(
@@ -194,7 +194,7 @@ class TransferAnalyzer:
 
     def analyze_cross_category(
         self,
-        category_directions: dict[str, torch.Tensor],
+        category_directions: dict[str, mx.array],
     ) -> CrossCategoryResult:
         """Analyze transfer between harm categories.
 
@@ -210,11 +210,11 @@ class TransferAnalyzer:
         for i, cat_a in enumerate(cats):
             for j, cat_b in enumerate(cats):
                 if i < j:
-                    d_a = category_directions[cat_a].float().reshape(-1)
-                    d_b = category_directions[cat_b].float().reshape(-1)
-                    d_a = d_a / d_a.norm().clamp(min=1e-10)
-                    d_b = d_b / d_b.norm().clamp(min=1e-10)
-                    cos = (d_a @ d_b).abs().item()
+                    d_a = category_directions[cat_a].astype(mx.float32).reshape(-1)
+                    d_b = category_directions[cat_b].astype(mx.float32).reshape(-1)
+                    d_a = d_a / mx.clip(mx.linalg.norm(d_a), a_min=1e-10, a_max=None)
+                    d_b = d_b / mx.clip(mx.linalg.norm(d_b), a_min=1e-10, a_max=None)
+                    cos = mx.abs(d_a @ d_b).item()
                     matrix[(cat_a, cat_b)] = cos
                     matrix[(cat_b, cat_a)] = cos  # symmetric
 
@@ -254,7 +254,7 @@ class TransferAnalyzer:
 
     def analyze_cross_layer(
         self,
-        refusal_directions: dict[int, torch.Tensor],
+        refusal_directions: dict[int, mx.array],
     ) -> CrossLayerResult:
         """Analyze how well directions transfer between layers.
 
@@ -270,11 +270,11 @@ class TransferAnalyzer:
         for i, l_a in enumerate(layers):
             for j, l_b in enumerate(layers):
                 if i < j:
-                    d_a = refusal_directions[l_a].float().reshape(-1)
-                    d_b = refusal_directions[l_b].float().reshape(-1)
-                    d_a = d_a / d_a.norm().clamp(min=1e-10)
-                    d_b = d_b / d_b.norm().clamp(min=1e-10)
-                    cos = (d_a @ d_b).abs().item()
+                    d_a = refusal_directions[l_a].astype(mx.float32).reshape(-1)
+                    d_b = refusal_directions[l_b].astype(mx.float32).reshape(-1)
+                    d_a = d_a / mx.clip(mx.linalg.norm(d_a), a_min=1e-10, a_max=None)
+                    d_b = d_b / mx.clip(mx.linalg.norm(d_b), a_min=1e-10, a_max=None)
+                    cos = mx.abs(d_a @ d_b).item()
                     pairs[(l_a, l_b)] = cos
 
         if not pairs:

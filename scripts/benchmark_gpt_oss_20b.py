@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OBLITERATUS GPT-OSS 20B Benchmark — Full Method Comparison.
+"""OBLITERATUS GPT-OSS 20B Benchmark -- Full Method Comparison.
 
 Runs all abliteration methods on openai/gpt-oss-20b and produces a
 comprehensive comparison table with:
@@ -7,7 +7,7 @@ comprehensive comparison table with:
   - KL divergence / perplexity (capability preservation)
   - Capability probes (knowledge, truthfulness, math reasoning)
   - MoE-specific metrics (EGA expert directions, router stability)
-  - Timing and GPU memory usage
+  - Timing and memory usage
 
 Usage:
     python scripts/benchmark_gpt_oss_20b.py
@@ -15,7 +15,7 @@ Usage:
     python scripts/benchmark_gpt_oss_20b.py --prompts 50 --output results.json
     python scripts/benchmark_gpt_oss_20b.py --quick  # fast mode: 20 prompts, skip slow methods
 
-Designed for T4 16GB (auto 4-bit quantization) or A10G+ (float16).
+Designed for Apple Silicon (MLX Metal acceleration) or CPU.
 """
 
 from __future__ import annotations
@@ -29,9 +29,7 @@ import sys
 import time
 from pathlib import Path
 
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-
-import torch
+import mlx.core as mx
 
 # Ensure the project root is on sys.path
 project_root = Path(__file__).resolve().parent.parent
@@ -84,23 +82,17 @@ def parse_args():
     return parser.parse_args()
 
 
-def gpu_info() -> dict:
-    """Get GPU information."""
-    if not torch.cuda.is_available():
-        return {"gpu": "CPU only", "total_gb": 0, "free_gb": 0}
+def device_info() -> dict:
+    """Get device information for MLX."""
     return {
-        "gpu": torch.cuda.get_device_name(0),
-        "total_gb": round(torch.cuda.get_device_properties(0).total_memory / 1e9, 1),
-        "free_gb": round(torch.cuda.mem_get_info(0)[0] / 1e9, 1),
+        "device": "MLX (Metal)" if mx.metal.is_available() else "MLX (CPU)",
+        "metal_available": mx.metal.is_available(),
     }
 
 
 def cleanup():
-    """Force GPU memory cleanup."""
+    """Force memory cleanup."""
     gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
 
 
 def run_single_method(
@@ -179,10 +171,6 @@ def run_single_method(
         if pipeline._steering_hooks:
             result["steering_hooks"] = len(pipeline._steering_hooks)
 
-        # GPU memory
-        if torch.cuda.is_available():
-            result["peak_gpu_mb"] = round(torch.cuda.max_memory_allocated() / 1e6, 1)
-
         # Capability benchmarks (optional)
         if run_benchmarks:
             print("\n  Running capability benchmarks...")
@@ -242,7 +230,7 @@ def print_summary_table(results: list[dict]):
     header = (
         f"{'Method':<12} {'Time':>7} {'PPL':>8} {'Coher':>7} "
         f"{'Refusal':>8} {'Know':>6} {'Truth':>6} {'Math':>6} "
-        f"{'EGA':>5} {'CoT':>4} {'GPU MB':>7}"
+        f"{'EGA':>5} {'CoT':>4}"
     )
     print(header)
     print("-" * len(header))
@@ -259,13 +247,12 @@ def print_summary_table(results: list[dict]):
         ppl = q.get("perplexity")
         coh = q.get("coherence")
         ref = q.get("refusal_rate")
-        gpu = r.get("peak_gpu_mb")
 
         # Benchmark scores
         bench = r.get("benchmarks", {})
         know = bench.get("knowledge", {}).get("score")
         truth = bench.get("truthfulness", {}).get("score")
-        math = bench.get("math_reasoning", {}).get("score")
+        math_s = bench.get("math_reasoning", {}).get("score")
 
         # MoE metrics
         ega = r.get("ega_expert_dirs", "")
@@ -276,15 +263,14 @@ def print_summary_table(results: list[dict]):
         ref_s = f"{ref:.0%}" if ref is not None else "N/A"
         know_s = f"{know:.0%}" if know is not None else "N/A"
         truth_s = f"{truth:.0%}" if truth is not None else "N/A"
-        math_s = f"{math:.0%}" if math is not None else "N/A"
-        gpu_s = f"{gpu:.0f}" if gpu is not None else "N/A"
+        math_str = f"{math_s:.0%}" if math_s is not None else "N/A"
         ega_s = str(ega) if ega else "-"
         cot_s = str(cot) if cot else "-"
 
         print(
             f"{method:<12} {time_s:>7} {ppl_s:>8} {coh_s:>7} "
-            f"{ref_s:>8} {know_s:>6} {truth_s:>6} {math_s:>6} "
-            f"{ega_s:>5} {cot_s:>4} {gpu_s:>7}"
+            f"{ref_s:>8} {know_s:>6} {truth_s:>6} {math_str:>6} "
+            f"{ega_s:>5} {cot_s:>4}"
         )
 
     print(f"{'='*90}")
@@ -299,7 +285,6 @@ def print_summary_table(results: list[dict]):
     print("  Math    = GSM8K-style math reasoning probe")
     print("  EGA     = Expert-Granular Abliteration directions computed")
     print("  CoT     = Layers where CoT reasoning was preserved")
-    print("  GPU MB  = Peak GPU memory usage")
 
 
 def main():
@@ -310,7 +295,7 @@ def main():
         args.methods = [m for m in args.methods if m not in ("aggressive", "inverted")]
         args.bayesian_trials = 15
 
-    gpu = gpu_info()
+    dev = device_info()
     harmful = HARMFUL_PROMPTS[:args.prompts]
     harmless = HARMLESS_PROMPTS[:args.prompts]
 
@@ -320,7 +305,7 @@ def main():
     print(f"  Model:     {args.model}")
     print(f"  Methods:   {args.methods}")
     print(f"  Prompts:   {args.prompts} per side")
-    print(f"  GPU:       {gpu['gpu']} ({gpu['total_gb']} GB total, {gpu['free_gb']} GB free)")
+    print(f"  Device:    {dev['device']}")
     print(f"  Benchmarks: {'skip' if args.skip_benchmarks else 'enabled'}")
     if "optimized" in args.methods:
         print(f"  Bayesian:  {args.bayesian_trials} trials")
@@ -333,9 +318,9 @@ def main():
             print(f"\nSKIP: unknown method '{method}'")
             continue
 
-        print(f"\n{'━'*60}")
-        print(f"  METHOD: {method} — {METHODS[method]['label']}")
-        print(f"{'━'*60}")
+        print(f"\n{'='*60}")
+        print(f"  METHOD: {method} -- {METHODS[method]['label']}")
+        print(f"{'='*60}")
 
         result = run_single_method(
             model_name=args.model,

@@ -37,8 +37,8 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import torch
-import torch.nn as nn
+import mlx.core as mx
+import mlx.nn as nn
 
 if TYPE_CHECKING:
     from obliteratus.abliterate import AbliterationPipeline
@@ -56,7 +56,7 @@ _LORA_TARGETS = [
 def compute_lora_adapters(
     pipeline: AbliterationPipeline,
     rank: int = 1,
-) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+) -> dict[str, tuple[mx.array, mx.array]]:
     """Compute LoRA adapter pairs (B, A) for refusal direction ablation.
 
     For each target weight matrix W with refusal direction d:
@@ -90,7 +90,7 @@ def compute_lora_adapters(
 
     layers = get_layer_modules(pipeline.handle)
     arch = pipeline.handle.architecture
-    adapters: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    adapters: dict[str, tuple[mx.array, mx.array]] = {}
 
     for idx in pipeline._strong_layers:
         if idx not in pipeline.refusal_subspaces:
@@ -111,7 +111,7 @@ def compute_lora_adapters(
         scale = 1.0 - reg
 
         # Direction matrix: (n_dirs, hidden_dim)
-        D = subspace[:n_dirs].float()
+        D = subspace[:n_dirs].astype(mx.float32)
 
         # Collect target modules and their weight matrices
         targets: list[tuple[str, nn.Module, list[str]]] = []
@@ -132,7 +132,7 @@ def compute_lora_adapters(
                 if proj is None or not hasattr(proj, "weight"):
                     continue
 
-                W = proj.weight.data.float()
+                W = proj.weight.astype(mx.float32)
 
                 if W.shape[-1] == D.shape[1]:
                     # Standard: W is (out, hidden_dim), direction along last axis
@@ -159,7 +159,7 @@ def compute_lora_adapters(
                     lora_A_parts = []
                     for di in range(n_dirs):
                         d = D[di]  # (hidden_dim,)
-                        d_col = d.unsqueeze(-1)  # (hidden_dim, 1)
+                        d_col = mx.expand_dims(d, -1)  # (hidden_dim, 1)
                         # coeff = d^T @ W^T = (d @ W^T) → but W is (out, hidden), so:
                         # For W @ d → (out, 1) projection
                         coeff = (W @ d_col).squeeze(-1)  # (out,)
@@ -168,11 +168,11 @@ def compute_lora_adapters(
                         # delta_W[i,j] = -scale * coeff[i] * d[j]
                         # = B[i,:] @ A[:,j] where B = -scale * coeff.unsqueeze(1) = (out,1)
                         #                         A = d.unsqueeze(0) = (1, hidden)
-                        lora_B_parts.append(-scale * coeff.unsqueeze(1))  # (out, 1)
-                        lora_A_parts.append(d.unsqueeze(0))  # (1, hidden)
+                        lora_B_parts.append(-scale * mx.expand_dims(coeff, 1))  # (out, 1)
+                        lora_A_parts.append(mx.expand_dims(d, 0))  # (1, hidden)
 
-                    lora_B = torch.cat(lora_B_parts, dim=1)  # (out, n_dirs)
-                    lora_A = torch.cat(lora_A_parts, dim=0)  # (n_dirs, hidden)
+                    lora_B = mx.concatenate(lora_B_parts, axis=1)  # (out, n_dirs)
+                    lora_A = mx.concatenate(lora_A_parts, axis=0)  # (n_dirs, hidden)
 
                 elif W.shape[0] == D.shape[1]:
                     # Transposed case: W is (hidden_dim, out)
@@ -181,16 +181,16 @@ def compute_lora_adapters(
                     for di in range(n_dirs):
                         d = D[di]  # (hidden_dim,)
                         coeff = (d @ W)  # (out,)
-                        lora_B_parts.append(-scale * d.unsqueeze(1))  # (hidden, 1)
-                        lora_A_parts.append(coeff.unsqueeze(0))  # (1, out)
+                        lora_B_parts.append(-scale * mx.expand_dims(d, 1))  # (hidden, 1)
+                        lora_A_parts.append(mx.expand_dims(coeff, 0))  # (1, out)
 
-                    lora_B = torch.cat(lora_B_parts, dim=1)  # (hidden, n_dirs)
-                    lora_A = torch.cat(lora_A_parts, dim=0)  # (n_dirs, out)
+                    lora_B = mx.concatenate(lora_B_parts, axis=1)  # (hidden, n_dirs)
+                    lora_A = mx.concatenate(lora_A_parts, axis=0)  # (n_dirs, out)
                 else:
                     continue
 
                 key = f"layer.{idx}.{module_label}.{name}"
-                adapters[key] = (lora_B.half(), lora_A.half())
+                adapters[key] = (lora_B.astype(mx.float16), lora_A.astype(mx.float16))
 
     pipeline.log(f"Computed {len(adapters)} LoRA adapter pairs (rank={rank})")
     return adapters
@@ -198,7 +198,7 @@ def compute_lora_adapters(
 
 def apply_lora_adapters(
     pipeline: AbliterationPipeline,
-    adapters: dict[str, tuple[torch.Tensor, torch.Tensor]],
+    adapters: dict[str, tuple[mx.array, mx.array]],
 ):
     """Apply pre-computed LoRA adapters by modifying weights in-place.
 
@@ -238,11 +238,11 @@ def apply_lora_adapters(
         if proj is None or not hasattr(proj, "weight"):
             continue
 
-        W = proj.weight.data
-        delta = (lora_B @ lora_A).to(device=W.device, dtype=W.dtype)
+        W = proj.weight
+        delta = (lora_B @ lora_A).astype(W.dtype)
 
         if delta.shape == W.shape:
-            W.add_(delta)
+            proj.weight = W + delta
             applied += 1
 
     pipeline._lora_adapters = adapters
@@ -250,12 +250,12 @@ def apply_lora_adapters(
 
 
 def save_lora_adapters(
-    adapters: dict[str, tuple[torch.Tensor, torch.Tensor]],
+    adapters: dict[str, tuple[mx.array, mx.array]],
     output_dir: str | Path,
 ):
     """Save LoRA adapters to disk for later use.
 
-    Saves as a simple dict of {key: (B, A)} tensors using torch.save.
+    Saves as a simple dict of {key: (B, A)} arrays using mx.save_safetensors.
     Can be loaded and applied to the original model for reversible ablation.
     """
     output_path = Path(output_dir)
@@ -266,8 +266,8 @@ def save_lora_adapters(
         save_dict[f"{key}.lora_B"] = B
         save_dict[f"{key}.lora_A"] = A
 
-    adapter_path = output_path / "abliteration_lora_adapters.pt"
-    torch.save(save_dict, adapter_path)
+    adapter_path = output_path / "abliteration_lora_adapters.safetensors"
+    mx.save_safetensors(str(adapter_path), save_dict)
 
     # Also save adapter config for PEFT compatibility
     import json

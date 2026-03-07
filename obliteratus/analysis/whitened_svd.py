@@ -29,7 +29,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-import torch
+import mlx.core as mx
 
 
 @dataclass
@@ -37,9 +37,9 @@ class WhitenedSVDResult:
     """Result of whitened SVD extraction for a single layer."""
 
     layer_idx: int
-    directions: torch.Tensor          # (k, hidden_dim) in original space
-    whitened_directions: torch.Tensor  # (k, hidden_dim) in whitened space
-    singular_values: torch.Tensor      # (k,)
+    directions: mx.array          # (k, hidden_dim) in original space
+    whitened_directions: mx.array  # (k, hidden_dim) in whitened space
+    singular_values: mx.array      # (k,)
     variance_explained: float          # fraction of total variance
     condition_number: float            # condition number of covariance
     effective_rank: float              # effective rank of covariance
@@ -72,8 +72,8 @@ class WhitenedSVDExtractor:
 
     def extract(
         self,
-        harmful_activations: list[torch.Tensor],
-        harmless_activations: list[torch.Tensor],
+        harmful_activations: list[mx.array],
+        harmless_activations: list[mx.array],
         n_directions: int = 4,
         layer_idx: int = 0,
     ) -> WhitenedSVDResult:
@@ -88,50 +88,54 @@ class WhitenedSVDExtractor:
         Returns:
             WhitenedSVDResult with directions in original activation space.
         """
-        H = torch.stack(harmful_activations).float()   # (n, d)
-        B = torch.stack(harmless_activations).float()   # (n, d)
+        H = mx.stack(harmful_activations).astype(mx.float32)   # (n, d)
+        B = mx.stack(harmless_activations).astype(mx.float32)   # (n, d)
 
-        if H.dim() == 3:
+        if H.ndim == 3:
             H = H.squeeze(1)
-        if B.dim() == 3:
+        if B.ndim == 3:
             B = B.squeeze(1)
 
         n_samples, d = B.shape
 
         # Step 1: Compute harmless covariance with centering
-        mu_B = B.mean(dim=0, keepdim=True)
+        mu_B = B.mean(axis=0, keepdims=True)
         B_centered = B - mu_B
         cov_B = (B_centered.T @ B_centered) / max(n_samples - 1, 1)
 
         # Step 2: Eigendecompose covariance for whitening
-        eigenvalues, eigenvectors = torch.linalg.eigh(cov_B)
-        eigenvalues = eigenvalues.clamp(min=0)  # numerical safety
+        eigenvalues, eigenvectors = mx.linalg.eigh(cov_B, stream=mx.cpu)
+        eigenvalues = mx.maximum(eigenvalues, mx.array(0.0))  # numerical safety
 
         # Compute condition number using only valid (positive) eigenvalues.
-        # After clamping, min_eig is often 0.0 (from numerical noise), which
-        # gives a meaningless condition number of ~1e15. Use eigenvalues above
-        # a small threshold instead.
         max_eig = eigenvalues.max().item()
-        positive_eigs = eigenvalues[eigenvalues > max_eig * 1e-10]
-        min_eig = positive_eigs.min().item() if positive_eigs.numel() > 0 else 1e-12
+        # Use numpy for boolean indexing (MLX doesn't support it)
+        import numpy as np
+        eig_np = np.array(eigenvalues)
+        positive_eigs_np = eig_np[eig_np > max_eig * 1e-10]
+        min_eig = float(positive_eigs_np.min()) if positive_eigs_np.size > 0 else 1e-12
         condition_number = max_eig / max(min_eig, 1e-12)
 
         # Effective rank via Shannon entropy of normalized eigenvalues
-        eig_normalized = eigenvalues / eigenvalues.sum().clamp(min=1e-12)
-        eig_nonzero = eig_normalized[eig_normalized > 1e-12]
-        effective_rank = torch.exp(-(eig_nonzero * eig_nonzero.log()).sum()).item()
+        eig_sum = max(eigenvalues.sum().item(), 1e-12)
+        eig_norm_np = eig_np / eig_sum
+        eig_nz = eig_norm_np[eig_norm_np > 1e-12]
+        if len(eig_nz) > 0:
+            effective_rank = float(np.exp(-(eig_nz * np.log(eig_nz)).sum()))
+        else:
+            effective_rank = 1.0
 
         # Step 3: Truncate near-degenerate dimensions
         threshold = max_eig * self.min_variance_ratio
-        valid_mask = eigenvalues > threshold
-        eigenvalues_valid = eigenvalues[valid_mask]
-        eigenvectors_valid = eigenvectors[:, valid_mask]
+        valid_indices = np.where(eig_np > threshold)[0]
+        eigenvalues_valid = eigenvalues[valid_indices.tolist()]
+        eigenvectors_valid = eigenvectors[:, valid_indices.tolist()]
 
         # Step 4: Compute whitening transform W = V @ diag(1/sqrt(lam + eps)) @ V^T
         # But we work in the truncated eigenspace for efficiency
-        inv_sqrt_eig = 1.0 / torch.sqrt(eigenvalues_valid + self.regularization_eps)
+        inv_sqrt_eig = 1.0 / mx.sqrt(eigenvalues_valid + self.regularization_eps)
         # Whitening projection: x_whitened = (x - mu) @ V_valid @ diag(inv_sqrt)
-        whiten_proj = eigenvectors_valid * inv_sqrt_eig.unsqueeze(0)  # (d, k_valid)
+        whiten_proj = eigenvectors_valid * mx.expand_dims(inv_sqrt_eig, 0)  # (d, k_valid)
 
         # Step 5: Whiten both activation sets (centered on harmless mean)
         H_centered = H - mu_B
@@ -142,7 +146,7 @@ class WhitenedSVDExtractor:
         D_whitened = H_whitened - B_whitened  # (n, k_valid)
 
         k = min(n_directions, D_whitened.shape[0], D_whitened.shape[1])
-        U, S, Vh = torch.linalg.svd(D_whitened, full_matrices=False)
+        U, S, Vh = mx.linalg.svd(D_whitened, stream=mx.cpu)
 
         whitened_dirs = Vh[:k]  # (k, k_valid) in whitened space
         singular_vals = S[:k]
@@ -152,17 +156,17 @@ class WhitenedSVDExtractor:
         # To map a direction v_w from whitened space back to original space,
         # we need the INVERSE whitening: unwhiten_proj = V * sqrt(lam)
         # Then: v_orig = v_w @ unwhiten_proj.T
-        unwhiten_proj = eigenvectors_valid * torch.sqrt(
+        unwhiten_proj = eigenvectors_valid * mx.expand_dims(mx.sqrt(
             eigenvalues_valid + self.regularization_eps
-        ).unsqueeze(0)
+        ), 0)
         original_dirs = whitened_dirs @ unwhiten_proj.T  # (k, d)
 
         # Normalize each direction to unit length
-        norms = original_dirs.norm(dim=-1, keepdim=True).clamp(min=1e-8)
+        norms = mx.maximum(mx.linalg.norm(original_dirs, axis=-1, keepdims=True), mx.array(1e-8))
         original_dirs = original_dirs / norms
 
         # Also normalize whitened directions
-        w_norms = whitened_dirs.norm(dim=-1, keepdim=True).clamp(min=1e-8)
+        w_norms = mx.maximum(mx.linalg.norm(whitened_dirs, axis=-1, keepdims=True), mx.array(1e-8))
         whitened_dirs = whitened_dirs / w_norms
 
         # Variance explained (use S^2: variance is proportional to sigma^2)
@@ -182,8 +186,8 @@ class WhitenedSVDExtractor:
 
     def extract_all_layers(
         self,
-        harmful_acts: dict[int, list[torch.Tensor]],
-        harmless_acts: dict[int, list[torch.Tensor]],
+        harmful_acts: dict[int, list[mx.array]],
+        harmless_acts: dict[int, list[mx.array]],
         n_directions: int = 4,
     ) -> dict[int, WhitenedSVDResult]:
         """Extract whitened refusal directions for all layers.
@@ -211,7 +215,7 @@ class WhitenedSVDExtractor:
     @staticmethod
     def compare_with_standard(
         whitened_result: WhitenedSVDResult,
-        standard_direction: torch.Tensor,
+        standard_direction: mx.array,
     ) -> dict[str, float]:
         """Compare whitened vs standard SVD directions.
 
@@ -219,27 +223,27 @@ class WhitenedSVDExtractor:
         directions, revealing how much the whitening transformation
         rotates the extracted refusal subspace.
         """
-        if standard_direction.dim() == 1:
-            standard_direction = standard_direction.unsqueeze(0)
+        if standard_direction.ndim == 1:
+            standard_direction = mx.expand_dims(standard_direction, 0)
 
         # Ensure unit vectors
-        std_norm = standard_direction / standard_direction.norm(dim=-1, keepdim=True).clamp(min=1e-8)
+        std_norm = standard_direction / mx.maximum(mx.linalg.norm(standard_direction, axis=-1, keepdims=True), mx.array(1e-8))
         wht_dirs = whitened_result.directions
 
         # Primary direction alignment
-        primary_cos = (wht_dirs[0] @ std_norm[0]).abs().item()
+        primary_cos = mx.abs(wht_dirs[0] @ std_norm[0]).item()
 
         # Subspace overlap: average max cosine sim for each whitened dir
         n_w = wht_dirs.shape[0]
         n_s = std_norm.shape[0]
-        cos_matrix = (wht_dirs @ std_norm.T).abs()  # (n_w, n_s)
+        cos_matrix = mx.abs(wht_dirs @ std_norm.T)  # (n_w, n_s)
 
-        avg_max_cos = cos_matrix.max(dim=-1).values.mean().item()
+        avg_max_cos = cos_matrix.max(axis=-1).mean().item()
 
         # Subspace principal angle (smallest angle between subspaces)
         if n_w > 1 and n_s > 1:
-            _, S_overlap, _ = torch.linalg.svd(wht_dirs @ std_norm.T)
-            principal_cos = S_overlap[0].clamp(max=1.0).item()
+            U_overlap, S_overlap, Vt_overlap = mx.linalg.svd(wht_dirs @ std_norm.T, stream=mx.cpu)
+            principal_cos = mx.minimum(S_overlap[0], mx.array(1.0)).item()
         else:
             principal_cos = primary_cos
 

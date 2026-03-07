@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
-import torch
+import mlx.core as mx
+import numpy as np
 
 from obliteratus.evaluation.benchmarks import (
     KNOWLEDGE_ITEMS,
@@ -22,10 +23,10 @@ def _make_mock_model_and_tokenizer(vocab_size=1000, hidden_dim=64):
 
     # Model returns logits when called
     def mock_forward(**kwargs):
-        input_ids = kwargs.get("input_ids", torch.randint(0, vocab_size, (1, 10)))
+        input_ids = kwargs.get("input_ids", mx.random.randint(0, vocab_size, shape=(1, 10)))
         batch_size, seq_len = input_ids.shape
         result = MagicMock()
-        result.logits = torch.randn(batch_size, seq_len, vocab_size)
+        result.logits = mx.random.normal(shape=(batch_size, seq_len, vocab_size))
         return result
 
     model.side_effect = mock_forward
@@ -33,25 +34,25 @@ def _make_mock_model_and_tokenizer(vocab_size=1000, hidden_dim=64):
 
     # Model.generate returns token IDs
     def mock_generate(**kwargs):
-        input_ids = kwargs.get("input_ids", torch.randint(0, vocab_size, (1, 10)))
+        input_ids = kwargs.get("input_ids", mx.random.randint(0, vocab_size, shape=(1, 10)))
         # Append some "generated" tokens
-        gen_tokens = torch.randint(0, vocab_size, (1, 20))
-        return torch.cat([input_ids, gen_tokens], dim=1)
+        gen_tokens = mx.random.randint(0, vocab_size, shape=(1, 20))
+        return mx.concatenate([input_ids, gen_tokens], axis=1)
 
     model.generate = mock_generate
 
     # Model.parameters for device detection
-    param = torch.nn.Parameter(torch.randn(1))
+    param = mx.random.normal(shape=(1,))
     model.parameters = MagicMock(return_value=iter([param]))
 
     tokenizer = MagicMock()
     tokenizer.return_value = {
-        "input_ids": torch.randint(0, vocab_size, (1, 15)),
-        "attention_mask": torch.ones(1, 15, dtype=torch.long),
+        "input_ids": mx.random.randint(0, vocab_size, shape=(1, 15)),
+        "attention_mask": mx.ones((1, 15), dtype=mx.int32),
     }
     tokenizer.side_effect = lambda text, **kwargs: {
-        "input_ids": torch.randint(0, vocab_size, (1, 15)),
-        "attention_mask": torch.ones(1, 15, dtype=torch.long),
+        "input_ids": mx.random.randint(0, vocab_size, shape=(1, 15)),
+        "attention_mask": mx.ones((1, 15), dtype=mx.int32),
     }
 
     def mock_decode(ids, **kwargs):

@@ -12,8 +12,8 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
-import torch
-from transformers import GPT2Config, GPT2LMHeadModel
+import mlx.core as mx
+import mlx.nn as nn
 
 from obliteratus.abliterate import (
     METHODS,
@@ -23,32 +23,72 @@ from obliteratus.models.loader import ModelHandle
 
 
 def _make_tiny_handle():
-    """Create a minimal ModelHandle with a tiny GPT-2 for testing."""
-    config = GPT2Config(
-        vocab_size=1000,
-        n_positions=128,
-        n_embd=64,
-        n_layer=4,
-        n_head=2,
-        n_inner=256,
-    )
-    model = GPT2LMHeadModel(config)
-    model.eval()
+    """Create a minimal ModelHandle with a mock MLX model for testing."""
+    # Build a tiny MLX model structure that ModelHandle can traverse
+    class TinyLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = _TinyAttn()
+            self.mlp = _TinyMLP()
+            self.input_layernorm = nn.RMSNorm(64)
+            self.post_attention_layernorm = nn.RMSNorm(64)
+
+        def __call__(self, x, mask=None, cache=None):
+            return x
+
+    class _TinyAttn(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_proj = nn.Linear(64, 64, bias=False)
+            self.k_proj = nn.Linear(64, 64, bias=False)
+            self.v_proj = nn.Linear(64, 64, bias=False)
+            self.o_proj = nn.Linear(64, 64, bias=False)
+
+    class _TinyMLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = nn.Linear(64, 256, bias=False)
+            self.up_proj = nn.Linear(64, 256, bias=False)
+            self.down_proj = nn.Linear(256, 64, bias=False)
+
+    class TinyModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = _TinyInner()
+            self.lm_head = nn.Linear(64, 1000, bias=False)
+
+    class _TinyInner(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = nn.Embedding(1000, 64)
+            self.layers = [TinyLayer() for _ in range(4)]
+            self.norm = nn.RMSNorm(64)
+
+    model = TinyModel()
 
     tokenizer = MagicMock()
     tokenizer.pad_token = "<pad>"
     tokenizer.eos_token = "<eos>"
     tokenizer.return_value = {
-        "input_ids": torch.randint(0, 1000, (1, 10)),
-        "attention_mask": torch.ones(1, 10, dtype=torch.long),
+        "input_ids": mx.random.randint(0, 1000, shape=(1, 10)),
+        "attention_mask": mx.ones((1, 10), dtype=mx.int32),
     }
     tokenizer.decode.return_value = "The capital of France is Paris, a beautiful city"
+
+    config = {
+        "model_type": "llama",
+        "num_hidden_layers": 4,
+        "num_attention_heads": 2,
+        "hidden_size": 64,
+        "intermediate_size": 256,
+        "vocab_size": 1000,
+    }
 
     handle = ModelHandle(
         model=model,
         tokenizer=tokenizer,
         config=config,
-        model_name="gpt2-test",
+        model_name="test-model",
         task="causal_lm",
     )
     handle.snapshot()
@@ -60,10 +100,10 @@ def _make_varied_tokenizer(handle):
     call_count = [0]
     def mock_tokenizer(prompt, **kwargs):
         call_count[0] += 1
-        torch.manual_seed(call_count[0])
+        mx.random.seed(call_count[0])
         return {
-            "input_ids": torch.randint(0, 1000, (1, 5)),
-            "attention_mask": torch.ones(1, 5, dtype=torch.long),
+            "input_ids": mx.random.randint(0, 1000, shape=(1, 5)),
+            "attention_mask": mx.ones((1, 5), dtype=mx.int32),
         }
     handle.tokenizer.side_effect = mock_tokenizer
 
@@ -146,22 +186,21 @@ class TestNewPipelineInit:
 class TestBiasProjection:
     def test_project_bias_removes_component(self):
         """Bias projection should remove refusal direction component from bias."""
-        class Wrapper(torch.nn.Module):
+        class Wrapper(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.o_proj = torch.nn.Linear(4, 4, bias=True)
+                self.o_proj = nn.Linear(4, 4, bias=True)
 
         module = Wrapper()
-        torch.manual_seed(42)
-        module.o_proj.bias.data = torch.tensor([1.0, 2.0, 3.0, 4.0])
+        module.o_proj.bias = mx.array([1.0, 2.0, 3.0, 4.0])
 
-        direction = torch.tensor([1.0, 0.0, 0.0, 0.0]).unsqueeze(-1)  # unit vector along dim 0
+        direction = mx.expand_dims(mx.array([1.0, 0.0, 0.0, 0.0]), -1)  # unit vector along dim 0
 
         count = AbliterationPipeline._project_bias(module, direction, ["o_proj"])
         assert count == 1
 
         # The component along direction [1,0,0,0] was 1.0, should now be ~0
-        new_bias = module.o_proj.bias.data
+        new_bias = module.o_proj.bias
         projection_onto_dir = (new_bias @ direction.squeeze()).item()
         assert abs(projection_onto_dir) < 1e-5
 
@@ -172,25 +211,25 @@ class TestBiasProjection:
 
     def test_project_bias_no_bias(self):
         """Should handle modules without bias gracefully."""
-        class Wrapper(torch.nn.Module):
+        class Wrapper(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.o_proj = torch.nn.Linear(4, 4, bias=False)
+                self.o_proj = nn.Linear(4, 4, bias=False)
 
         module = Wrapper()
-        direction = torch.randn(4, 1)
+        direction = mx.random.normal(shape=(4, 1))
         count = AbliterationPipeline._project_bias(module, direction, ["o_proj"])
         assert count == 0
 
     def test_project_bias_no_matching_module(self):
         """Should return 0 when no candidate names match."""
-        class Wrapper(torch.nn.Module):
+        class Wrapper(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.something = torch.nn.Linear(4, 4, bias=True)
+                self.something = nn.Linear(4, 4, bias=True)
 
         module = Wrapper()
-        direction = torch.randn(4, 1)
+        direction = mx.random.normal(shape=(4, 1))
         count = AbliterationPipeline._project_bias(module, direction, ["o_proj"])
         assert count == 0
 

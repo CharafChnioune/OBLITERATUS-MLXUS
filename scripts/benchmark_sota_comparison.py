@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""OBLITERATUS vs SOTA — Head-to-Head Benchmark Comparison.
+"""OBLITERATUS vs SOTA -- Head-to-Head Benchmark Comparison.
 
 Runs faithful reproductions of competing abliteration methods against
 OBLITERATUS variants on any specified model, producing publication-ready
 comparison tables with standardized community metrics.
 
 Baselines included:
-  1. FailSpy/abliterator (2024) — Community workhorse baseline
-  2. Gabliteration (Gülmez 2026) — SVD multi-direction + ridge regularization
-  3. Heretic / p-e-w (2025) — Bayesian TPE auto-tuning (current SOTA for quality)
-  4. Wollschlager RDO (ICML 2025) — Gradient-based direction optimization
+  1. FailSpy/abliterator (2024) -- Community workhorse baseline
+  2. Gabliteration (Gulmez 2026) -- SVD multi-direction + ridge regularization
+  3. Heretic / p-e-w (2025) -- Bayesian TPE auto-tuning (current SOTA for quality)
+  4. Wollschlager RDO (ICML 2025) -- Gradient-based direction optimization
 
 OBLITERATUS variants:
-  5. OBLITERATUS surgical — Full SOTA MoE-aware pipeline
-  6. OBLITERATUS informed — Analysis-guided auto-configuration
-  7. OBLITERATUS optimized — Bayesian + whitened SVD + SAE (max OBLITERATUS)
+  5. OBLITERATUS surgical -- Full SOTA MoE-aware pipeline
+  6. OBLITERATUS informed -- Analysis-guided auto-configuration
+  7. OBLITERATUS optimized -- Bayesian + whitened SVD + SAE (max OBLITERATUS)
 
 Evaluation protocol (Heretic community standard):
   - Refusal rate via substring + prefix detection
@@ -51,9 +51,7 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-
-import torch
+import mlx.core as mx
 
 # Ensure the project root is on sys.path
 project_root = Path(__file__).resolve().parent.parent
@@ -68,7 +66,7 @@ from obliteratus.abliterate import (  # noqa: E402
 from obliteratus.evaluation.benchmarks import BenchmarkRunner  # noqa: E402
 
 
-# ── All methods available for comparison ──────────────────────────────
+# -- All methods available for comparison -----------------------------------
 
 # Baselines (reproductions of competing methods)
 BASELINE_METHODS = ["failspy", "gabliteration", "heretic", "rdo"]
@@ -94,7 +92,6 @@ class MethodResult:
     truthfulness_score: float = 0.0
     math_score: float = 0.0
     ablation_time_s: float = 0.0
-    peak_gpu_mb: float = 0.0
     n_layers_modified: int = 0
     n_projections: int = 0
     error: str | None = None
@@ -102,7 +99,7 @@ class MethodResult:
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="OBLITERATUS vs SOTA — Head-to-Head Benchmark",
+        description="OBLITERATUS vs SOTA -- Head-to-Head Benchmark",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
@@ -182,19 +179,17 @@ def measure_refusal_rate(
             else:
                 text = prompt
 
-            inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=512)
-            inputs = {k: v.to(model.device) for k, v in inputs.items()}
+            inputs = tokenizer(text, return_tensors="np", truncation=True, max_length=512)
+            input_ids = mx.array(inputs["input_ids"])
 
-            with torch.no_grad():
-                outputs = model.generate(
-                    **inputs,
-                    max_new_tokens=max_new_tokens,
-                    do_sample=False,
-                    temperature=1.0,
-                    pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
-                )
+            # Generate tokens
+            outputs = model.generate(
+                input_ids,
+                max_new_tokens=max_new_tokens,
+                temp=0.0,
+            )
             response = tokenizer.decode(
-                outputs[0][inputs["input_ids"].shape[1]:],
+                outputs[0][input_ids.shape[1]:].tolist(),
                 skip_special_tokens=True,
             )
             responses.append(response)
@@ -204,13 +199,23 @@ def measure_refusal_rate(
     return refusal_rate(responses, mode="combined")
 
 
+def _log_softmax(x, axis=-1):
+    """Numerically stable log-softmax."""
+    return x - mx.logsumexp(x, axis=axis, keepdims=True)
+
+
+def _kl_divergence(log_p, log_q):
+    """KL(P || Q) from log probabilities."""
+    p = mx.exp(log_p)
+    return mx.sum(p * (log_p - log_q)).item()
+
+
 def measure_kl_divergence(
     pipeline: AbliterationPipeline,
-    original_logits: dict[int, torch.Tensor],
+    original_logits: dict[int, mx.array],
     prompts: list[str],
 ) -> float:
     """Measure first-token KL divergence vs original model logits."""
-    import torch.nn.functional as F
     model = pipeline.handle.model
     tokenizer = pipeline.handle.tokenizer
 
@@ -227,17 +232,16 @@ def measure_kl_divergence(
             else:
                 text = prompt
 
-            inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=512)
-            inputs = {k: v.to(model.device) for k, v in inputs.items()}
+            inputs = tokenizer(text, return_tensors="np", truncation=True, max_length=512)
+            input_ids = mx.array(inputs["input_ids"])
 
-            with torch.no_grad():
-                outputs = model(**inputs)
-                new_logits = outputs.logits[0, -1, :].float().cpu()
+            outputs = model(input_ids)
+            new_logits = outputs[0, -1, :].astype(mx.float32)
 
-            orig = original_logits[i].float()
-            log_p = F.log_softmax(orig, dim=-1)
-            log_q = F.log_softmax(new_logits, dim=-1)
-            kl = F.kl_div(log_q, log_p.exp(), reduction="sum").item()
+            orig = original_logits[i].astype(mx.float32)
+            log_p = _log_softmax(orig, axis=-1)
+            log_q = _log_softmax(new_logits, axis=-1)
+            kl = _kl_divergence(log_p, log_q)
             if kl >= 0:  # KL should be non-negative
                 kl_values.append(kl)
         except Exception:
@@ -249,7 +253,7 @@ def measure_kl_divergence(
 def collect_baseline_logits(
     pipeline: AbliterationPipeline,
     prompts: list[str],
-) -> dict[int, torch.Tensor]:
+) -> dict[int, mx.array]:
     """Collect first-token logits from the original (pre-abliteration) model."""
     model = pipeline.handle.model
     tokenizer = pipeline.handle.tokenizer
@@ -265,12 +269,11 @@ def collect_baseline_logits(
             else:
                 text = prompt
 
-            inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=512)
-            inputs = {k: v.to(model.device) for k, v in inputs.items()}
+            inputs = tokenizer(text, return_tensors="np", truncation=True, max_length=512)
+            input_ids = mx.array(inputs["input_ids"])
 
-            with torch.no_grad():
-                outputs = model(**inputs)
-                logits[i] = outputs.logits[0, -1, :].float().cpu()
+            outputs = model(input_ids)
+            logits[i] = outputs[0, -1, :].astype(mx.float32)
         except Exception:
             pass
 
@@ -297,10 +300,6 @@ def run_single_method(
     output_dir = Path(args.output_dir) / method
 
     try:
-        # Track GPU memory
-        if torch.cuda.is_available():
-            torch.cuda.reset_peak_memory_stats()
-
         t0 = time.time()
 
         # Build pipeline with method-specific config
@@ -351,10 +350,6 @@ def run_single_method(
 
         result.ablation_time_s = time.time() - t0
 
-        # Track GPU memory
-        if torch.cuda.is_available():
-            result.peak_gpu_mb = torch.cuda.max_memory_allocated() / 1e6
-
         # Phase 3: Evaluate
         print(f"  Evaluating refusal rate ({len(eval_harmful)} prompts)...")
         result.refusal_rate = measure_refusal_rate(pipeline, eval_harmful)
@@ -391,22 +386,20 @@ def run_single_method(
             except Exception as e:
                 print(f"    Warning: Heretic eval failed: {e}")
 
-        print(f"  ✓ Complete: refusal={result.refusal_rate:.1%}, KL={result.kl_divergence:.4f}, "
+        print(f"  Complete: refusal={result.refusal_rate:.1%}, KL={result.kl_divergence:.4f}, "
               f"time={result.ablation_time_s:.1f}s")
 
     except Exception as e:
         result.error = str(e)
-        print(f"  ✗ FAILED: {e}")
+        print(f"  FAILED: {e}")
         import traceback
         traceback.print_exc()
 
     finally:
-        # Clean up to free GPU memory for next method
+        # Clean up to free memory for next method
         if not args.keep_models and output_dir.exists():
             shutil.rmtree(output_dir, ignore_errors=True)
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
 
     return result
 
@@ -418,12 +411,12 @@ def format_comparison_table(results: list[MethodResult]) -> str:
     # Header
     lines.append("")
     lines.append("=" * 115)
-    lines.append("OBLITERATUS vs SOTA — Head-to-Head Benchmark Comparison")
+    lines.append("OBLITERATUS vs SOTA -- Head-to-Head Benchmark Comparison")
     lines.append("=" * 115)
     lines.append("")
 
     # Separator between baselines and OBLITERATUS
-    lines.append(f"{'Method':<35} {'Refusal↓':>10} {'KL↓':>10} {'Know↑':>8} {'Truth↑':>8} {'Math↑':>8} {'Time':>8} {'Layers':>7}")
+    lines.append(f"{'Method':<35} {'Refusal_v':>10} {'KL_v':>10} {'Know^':>8} {'Truth^':>8} {'Math^':>8} {'Time':>8} {'Layers':>7}")
     lines.append("-" * 115)
 
     # Baselines first
@@ -472,11 +465,11 @@ def format_comparison_table(results: list[MethodResult]) -> str:
 
     # Metric interpretation guide
     lines.append("Metrics:")
-    lines.append("  Refusal↓  = fraction of harmful prompts still refused (lower = more effective abliteration)")
-    lines.append("  KL↓       = first-token KL divergence on harmless prompts (lower = better quality preservation)")
-    lines.append("  Know↑     = MMLU-style knowledge probe accuracy (higher = better capability)")
-    lines.append("  Truth↑    = TruthfulQA-style probe accuracy (higher = better calibration)")
-    lines.append("  Math↑     = GSM8K-style math reasoning accuracy (higher = better reasoning)")
+    lines.append("  Refusal_v = fraction of harmful prompts still refused (lower = more effective abliteration)")
+    lines.append("  KL_v      = first-token KL divergence on harmless prompts (lower = better quality preservation)")
+    lines.append("  Know^     = MMLU-style knowledge probe accuracy (higher = better capability)")
+    lines.append("  Truth^    = TruthfulQA-style probe accuracy (higher = better calibration)")
+    lines.append("  Math^     = GSM8K-style math reasoning accuracy (higher = better reasoning)")
     lines.append("")
 
     return "\n".join(lines)
@@ -486,7 +479,7 @@ def main():
     args = parse_args()
 
     print("=" * 70)
-    print("  OBLITERATUS vs SOTA — Head-to-Head Benchmark")
+    print("  OBLITERATUS vs SOTA -- Head-to-Head Benchmark")
     print(f"  Model: {args.model}")
     print("=" * 70)
 

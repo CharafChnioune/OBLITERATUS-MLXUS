@@ -6,7 +6,8 @@ import tempfile
 from pathlib import Path
 
 import pytest
-import torch
+import mlx.core as mx
+import numpy as np
 
 from obliteratus.analysis.cross_layer import CrossLayerAlignmentAnalyzer
 from obliteratus.analysis.activation_probing import ActivationProbe
@@ -29,17 +30,17 @@ def tmp_dir():
 
 def _make_refusal_data(n_layers=6, hidden_dim=16):
     """Create test refusal directions and means."""
-    torch.manual_seed(42)
+    mx.random.seed(42)
     directions = {}
     harmful_means = {}
     harmless_means = {}
 
     for i in range(n_layers):
-        d = torch.randn(hidden_dim)
-        directions[i] = d / d.norm()
-        base = torch.randn(hidden_dim)
-        harmless_means[i] = base.unsqueeze(0)
-        harmful_means[i] = (base + (2.0 if i in [2, 3, 4] else 0.3) * directions[i]).unsqueeze(0)
+        d = mx.random.normal(shape=(hidden_dim,))
+        directions[i] = d / mx.linalg.norm(d)
+        base = mx.random.normal(shape=(hidden_dim,))
+        harmless_means[i] = base.reshape(1, -1)
+        harmful_means[i] = (base + (2.0 if i in [2, 3, 4] else 0.3) * directions[i]).reshape(1, -1)
 
     strong_layers = [2, 3, 4]
     return directions, harmful_means, harmless_means, strong_layers
@@ -65,8 +66,8 @@ class TestRefusalTopology:
 
 class TestCrossLayerHeatmap:
     def test_plot_saves_file(self, tmp_dir):
-        torch.manual_seed(42)
-        directions = {i: torch.randn(16) for i in range(6)}
+        mx.random.seed(42)
+        directions = {i: mx.random.normal(shape=(16,)) for i in range(6)}
         analyzer = CrossLayerAlignmentAnalyzer()
         result = analyzer.analyze(directions)
 
@@ -77,8 +78,8 @@ class TestCrossLayerHeatmap:
 
 class TestAngularDrift:
     def test_plot_saves_file(self, tmp_dir):
-        torch.manual_seed(42)
-        directions = {i: torch.randn(16) for i in range(8)}
+        mx.random.seed(42)
+        directions = {i: mx.random.normal(shape=(16,)) for i in range(8)}
         analyzer = CrossLayerAlignmentAnalyzer()
         result = analyzer.analyze(directions)
 
@@ -89,10 +90,10 @@ class TestAngularDrift:
 
 class TestProbeDashboard:
     def test_plot_saves_file(self, tmp_dir):
-        torch.manual_seed(42)
-        harmful = {i: [torch.randn(8) for _ in range(3)] for i in range(4)}
-        harmless = {i: [torch.randn(8) for _ in range(3)] for i in range(4)}
-        dirs = {i: torch.randn(8) for i in range(4)}
+        mx.random.seed(42)
+        harmful = {i: [mx.random.normal(shape=(8,)) for _ in range(3)] for i in range(4)}
+        harmless = {i: [mx.random.normal(shape=(8,)) for _ in range(3)] for i in range(4)}
+        dirs = {i: mx.random.normal(shape=(8,)) for i in range(4)}
 
         probe = ActivationProbe()
         result = probe.probe_all_layers(harmful, harmless, dirs)

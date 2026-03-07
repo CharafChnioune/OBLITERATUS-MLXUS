@@ -65,12 +65,12 @@ class TestDirectImports:
 
     def test_reproducibility(self):
         from obliteratus.reproducibility import set_seed
-        import torch
+        import mlx.core as mx
         set_seed(999, deterministic=False)
-        a = torch.randn(10)
+        a = mx.random.normal(shape=(10,))
         set_seed(999, deterministic=False)
-        b = torch.randn(10)
-        assert torch.equal(a, b)
+        b = mx.random.normal(shape=(10,))
+        assert mx.array_equal(a, b)
 
     def test_baselines(self):
         from obliteratus.evaluation.baselines import (

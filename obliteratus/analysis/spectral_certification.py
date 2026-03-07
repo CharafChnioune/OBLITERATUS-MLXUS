@@ -1,6 +1,6 @@
 """Spectral Abliteration Completeness Certification via Random Matrix Theory.
 
-Current abliteration tools test success empirically — run harmful prompts,
+Current abliteration tools test success empirically -- run harmful prompts,
 check if refusal drops. There is no formal guarantee that abliteration is
 complete. Extended-refusal fine-tuning (Shairah et al., KAUST, May 2025)
 distributes refusal into many low-energy dimensions, defeating single-
@@ -37,7 +37,7 @@ import math
 from dataclasses import dataclass
 from enum import Enum
 
-import torch
+import mlx.core as mx
 
 logger = logging.getLogger(__name__)
 
@@ -109,8 +109,8 @@ class SpectralCertificate:
 class EigenvalueAnalysis:
     """Detailed eigenvalue decomposition of the residual covariance."""
 
-    eigenvalues: torch.Tensor              # all eigenvalues (descending)
-    eigenvectors: torch.Tensor             # corresponding eigenvectors
+    eigenvalues: mx.array              # all eigenvalues (descending)
+    eigenvectors: mx.array             # corresponding eigenvectors
     above_threshold: list[int]             # indices above BBP threshold
     in_bulk: list[int]                     # indices within MP bulk
     signal_subspace_dim: int               # dimension of signal subspace
@@ -143,8 +143,8 @@ class SpectralCertifier:
 
     def certify(
         self,
-        harmful_activations: torch.Tensor,
-        harmless_activations: torch.Tensor,
+        harmful_activations: mx.array,
+        harmless_activations: mx.array,
         layer_idx: int = -1,
     ) -> SpectralCertificate:
         """Certify abliteration completeness for one layer.
@@ -164,32 +164,27 @@ class SpectralCertifier:
         n = n_h + n_b
 
         # Step 1: Compute difference covariance matrix
-        # Pooled covariance minus individual covariances
-        harmful_mean = harmful_activations.mean(dim=0)
-        harmless_mean = harmless_activations.mean(dim=0)
+        harmful_mean = harmful_activations.mean(axis=0)
+        harmless_mean = harmless_activations.mean(axis=0)
 
         diff = harmful_mean - harmless_mean
-        diff_norm = diff.norm().item()
+        diff_norm = mx.linalg.norm(diff).item()
 
-        # Between-class scatter
         harmful_centered = harmful_activations - harmful_mean
         harmless_centered = harmless_activations - harmless_mean
 
-        # Pooled within-class covariance
         cov_h = harmful_centered.T @ harmful_centered / max(n_h - 1, 1)
         cov_b = harmless_centered.T @ harmless_centered / max(n_b - 1, 1)
         pooled_cov = (cov_h * n_h + cov_b * n_b) / max(n - 2, 1)
 
-        # Step 2: Estimate noise variance (median eigenvalue method)
+        # Step 2: Estimate noise variance
         noise_var = self._estimate_noise_variance(pooled_cov, n, d)
 
         # Step 3: Compute BBP threshold
-        gamma = d / max(n, 1)  # aspect ratio
+        gamma = d / max(n, 1)
 
-        # Isotropic BBP threshold
         isotropic_threshold = noise_var * (1 + math.sqrt(gamma)) ** 2
 
-        # Non-isotropic correction (OBLITERATUS heuristic extension)
         kappa = self._estimate_condition_number(pooled_cov)
         anisotropic_threshold = isotropic_threshold * math.sqrt(kappa)
         anisotropy_correction = math.sqrt(kappa)
@@ -201,17 +196,16 @@ class SpectralCertifier:
         mp_lower = noise_var * max(0, (1 - math.sqrt(gamma)) ** 2)
 
         # Step 5: Eigenvalue analysis of between-class covariance
-        between_cov = torch.outer(diff, diff)  # rank-1 between-class scatter
+        between_cov = mx.outer(diff, diff)
         eigen_result = self._eigenvalue_analysis(
             between_cov, bbp_threshold, mp_upper
         )
 
         # Step 6: Classify certification level
-        leading_eig = eigen_result.eigenvalues[0].item() if eigen_result.eigenvalues.numel() > 0 else 0.0
+        leading_eig = eigen_result.eigenvalues[0].item() if eigen_result.eigenvalues.size > 0 else 0.0
         n_above = len(eigen_result.above_threshold)
         eigenvalue_margin = leading_eig - bbp_threshold
 
-        # Signal analysis
         signal_energy = sum(
             eigen_result.eigenvalues[i].item()
             for i in eigen_result.above_threshold
@@ -221,7 +215,6 @@ class SpectralCertifier:
         snr = signal_energy / max(noise_energy, 1e-10)
 
         # Distributed refusal detection
-        # Look for many weak eigenvalues between MP upper edge and BBP threshold
         weak_dims = [
             i for i in range(len(eigen_result.eigenvalues))
             if mp_upper < eigen_result.eigenvalues[i].item() < bbp_threshold
@@ -233,7 +226,6 @@ class SpectralCertifier:
         )
 
         # Sample sufficiency check
-        # From BBP: need n > d / rho^2 where rho = signal_strength / noise_var
         rho = diff_norm / max(math.sqrt(noise_var), 1e-10)
         n_required = max(self.min_samples, int(d / max(rho ** 2, 0.01)))
         is_sufficient = n >= n_required
@@ -310,14 +302,10 @@ class SpectralCertifier:
 
     def certify_all_layers(
         self,
-        harmful_activations: dict[int, torch.Tensor],
-        harmless_activations: dict[int, torch.Tensor],
+        harmful_activations: dict[int, mx.array],
+        harmless_activations: dict[int, mx.array],
     ) -> dict[int, SpectralCertificate]:
-        """Certify abliteration completeness across all layers.
-
-        Returns a certificate for each layer. Overall certification
-        is the worst (most RED) across all layers.
-        """
+        """Certify abliteration completeness across all layers."""
         results = {}
         for layer_idx in sorted(harmful_activations.keys()):
             if layer_idx not in harmless_activations:
@@ -332,14 +320,10 @@ class SpectralCertifier:
     def overall_certification(
         self, layer_certificates: dict[int, SpectralCertificate]
     ) -> SpectralCertificate | None:
-        """Compute overall certification from per-layer certificates.
-
-        The overall level is the WORST across all layers (most RED).
-        """
+        """Compute overall certification from per-layer certificates."""
         if not layer_certificates:
             return None
 
-        # Worst level wins
         levels = [c.level for c in layer_certificates.values()]
         if CertificationLevel.RED in levels:
             worst = CertificationLevel.RED
@@ -348,7 +332,6 @@ class SpectralCertifier:
         else:
             worst = CertificationLevel.GREEN
 
-        # Find the certificate with the worst level
         for cert in layer_certificates.values():
             if cert.level == worst:
                 return cert
@@ -357,24 +340,17 @@ class SpectralCertifier:
 
     def _estimate_noise_variance(
         self,
-        covariance: torch.Tensor,
+        covariance: mx.array,
         n: int,
         d: int,
     ) -> float:
-        """Estimate noise variance using the median eigenvalue method.
-
-        The median eigenvalue of the sample covariance converges to the
-        noise variance times a known quantile of the Marchenko-Pastur
-        distribution.
-        """
+        """Estimate noise variance using the median eigenvalue method."""
         try:
-            eigenvalues = torch.linalg.eigvalsh(covariance)
+            eigenvalues = mx.linalg.eigvalsh(covariance, stream=mx.cpu)
             median_eig = eigenvalues[len(eigenvalues) // 2].item()
 
-            # Correct for MP bias: median of MP distribution
             gamma = d / max(n, 1)
             if gamma < 1:
-                # MP median approximation (from Bai & Silverstein)
                 mp_median_ratio = (1 + math.sqrt(gamma)) ** 2 * 0.5
                 noise_var = median_eig / max(mp_median_ratio, 1e-10)
             else:
@@ -385,13 +361,14 @@ class SpectralCertifier:
             return 1.0
 
     def _estimate_condition_number(
-        self, covariance: torch.Tensor
+        self, covariance: mx.array
     ) -> float:
         """Estimate condition number of the covariance matrix."""
         try:
-            eigenvalues = torch.linalg.eigvalsh(covariance)
-            pos_eigs = eigenvalues[eigenvalues > 1e-10]
-            if len(pos_eigs) < 2:
+            eigenvalues = mx.linalg.eigvalsh(covariance, stream=mx.cpu)
+            pos_mask = eigenvalues > 1e-10
+            pos_eigs = eigenvalues[pos_mask]
+            if pos_eigs.size < 2:
                 return 1.0
             kappa = (pos_eigs[-1] / pos_eigs[0]).item()
             return max(1.0, min(kappa, 1e6))
@@ -400,22 +377,22 @@ class SpectralCertifier:
 
     def _eigenvalue_analysis(
         self,
-        between_cov: torch.Tensor,
+        between_cov: mx.array,
         bbp_threshold: float,
         mp_upper: float,
     ) -> EigenvalueAnalysis:
         """Analyze eigenvalues of the between-class covariance."""
         try:
-            eigenvalues, eigenvectors = torch.linalg.eigh(between_cov)
+            eigenvalues, eigenvectors = mx.linalg.eigh(between_cov, stream=mx.cpu)
             # Sort descending
-            idx = eigenvalues.argsort(descending=True)
+            idx = mx.argsort(eigenvalues)[::-1]
             eigenvalues = eigenvalues[idx]
             eigenvectors = eigenvectors[:, idx]
 
-            above = [i for i, e in enumerate(eigenvalues) if e.item() > bbp_threshold]
+            above = [i for i, e in enumerate(eigenvalues.tolist()) if e > bbp_threshold]
             in_bulk = [
-                i for i, e in enumerate(eigenvalues)
-                if mp_upper * 0.01 < e.item() <= bbp_threshold
+                i for i, e in enumerate(eigenvalues.tolist())
+                if mp_upper * 0.01 < e <= bbp_threshold
             ]
             signal_dim = len(above)
 
@@ -428,8 +405,8 @@ class SpectralCertifier:
             )
         except Exception:
             return EigenvalueAnalysis(
-                eigenvalues=torch.tensor([0.0]),
-                eigenvectors=torch.zeros(1, 1),
+                eigenvalues=mx.array([0.0]),
+                eigenvectors=mx.zeros((1, 1)),
                 above_threshold=[],
                 in_bulk=[],
                 signal_subspace_dim=0,

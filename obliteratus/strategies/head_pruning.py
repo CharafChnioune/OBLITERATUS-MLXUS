@@ -2,12 +2,36 @@
 
 from __future__ import annotations
 
-import torch
+import mlx.core as mx
 
 from obliteratus.models.loader import ModelHandle
 from obliteratus.strategies.base import AblationSpec, AblationStrategy
 from obliteratus.strategies.registry import register_strategy
 from obliteratus.strategies.utils import get_layer_modules, get_attention_module
+
+
+def _zero_rows(weight: mx.array, start: int, end: int) -> mx.array:
+    """Zero out rows [start:end] of a weight matrix."""
+    top = weight[:start]
+    mid = mx.zeros((end - start, weight.shape[1]), dtype=weight.dtype)
+    bot = weight[end:]
+    return mx.concatenate([top, mid, bot], axis=0)
+
+
+def _zero_cols(weight: mx.array, start: int, end: int) -> mx.array:
+    """Zero out columns [start:end] of a weight matrix."""
+    left = weight[:, :start]
+    mid = mx.zeros((weight.shape[0], end - start), dtype=weight.dtype)
+    right = weight[:, end:]
+    return mx.concatenate([left, mid, right], axis=1)
+
+
+def _zero_slice(bias: mx.array, start: int, end: int) -> mx.array:
+    """Zero out elements [start:end] of a 1-D bias vector."""
+    pre = bias[:start]
+    mid = mx.zeros((end - start,), dtype=bias.dtype)
+    post = bias[end:]
+    return mx.concatenate([pre, mid, post])
 
 
 @register_strategy
@@ -48,36 +72,35 @@ class HeadPruningStrategy(AblationStrategy):
         start = head_idx * head_dim
         end = start + head_dim
 
-        with torch.no_grad():
-            # GPT-2 uses Conv1D (c_attn fuses Q/K/V, shape [in, 3*out])
-            c_attn = getattr(attn, "c_attn", None)
-            if c_attn is not None and hasattr(c_attn, "weight"):
-                # Conv1D weight shape: (in_features, out_features)
-                # Q/K/V are stacked: [0:H], [H:2H], [2H:3H] in the out dim
-                H = handle.hidden_size
+        # GPT-2 uses Conv1D (c_attn fuses Q/K/V, shape [in, 3*out])
+        c_attn = getattr(attn, "c_attn", None)
+        if c_attn is not None and hasattr(c_attn, "weight"):
+            H = handle.hidden_size
+            w = c_attn.weight
+            for offset in (0, H, 2 * H):
+                w = _zero_cols(w, offset + start, offset + end)
+            c_attn.weight = w
+            if hasattr(c_attn, "bias") and c_attn.bias is not None:
+                b = c_attn.bias
                 for offset in (0, H, 2 * H):
-                    c_attn.weight.data[:, offset + start : offset + end] = 0.0
-                    if c_attn.bias is not None:
-                        c_attn.bias.data[offset + start : offset + end] = 0.0
+                    b = _zero_slice(b, offset + start, offset + end)
+                c_attn.bias = b
 
-                # Zero out the corresponding output projection slice
-                c_proj = getattr(attn, "c_proj", None)
-                if c_proj is not None and hasattr(c_proj, "weight"):
-                    c_proj.weight.data[start:end, :] = 0.0
-                    if c_proj.bias is not None:
-                        c_proj.bias.data[:] += 0  # bias is full-size, don't slice
-                return
+            c_proj = getattr(attn, "c_proj", None)
+            if c_proj is not None and hasattr(c_proj, "weight"):
+                c_proj.weight = _zero_rows(c_proj.weight, start, end)
+            return
 
-            # Standard architectures: separate Q/K/V projections (LLaMA, Mistral, etc.)
-            for proj_name in ("q_proj", "k_proj", "v_proj", "query", "key", "value"):
-                proj = getattr(attn, proj_name, None)
-                if proj is not None and hasattr(proj, "weight"):
-                    proj.weight.data[start:end, :] = 0.0
-                    if proj.bias is not None:
-                        proj.bias.data[start:end] = 0.0
+        # Standard architectures: separate Q/K/V projections (LLaMA, Mistral, etc.)
+        for proj_name in ("q_proj", "k_proj", "v_proj", "query", "key", "value"):
+            proj = getattr(attn, proj_name, None)
+            if proj is not None and hasattr(proj, "weight"):
+                proj.weight = _zero_rows(proj.weight, start, end)
+                if hasattr(proj, "bias") and proj.bias is not None:
+                    proj.bias = _zero_slice(proj.bias, start, end)
 
-            # Also zero-out the corresponding output projection slice
-            for proj_name in ("o_proj", "out_proj", "dense"):
-                proj = getattr(attn, proj_name, None)
-                if proj is not None and hasattr(proj, "weight"):
-                    proj.weight.data[:, start:end] = 0.0
+        # Also zero-out the corresponding output projection slice
+        for proj_name in ("o_proj", "out_proj", "dense"):
+            proj = getattr(attn, proj_name, None)
+            if proj is not None and hasattr(proj, "weight"):
+                proj.weight = _zero_cols(proj.weight, start, end)

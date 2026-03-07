@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
-import torch
+import mlx.core as mx
 
 from obliteratus.analysis.logit_lens import (
     RefusalLogitLens,
@@ -21,16 +21,13 @@ def _make_mock_model(hidden_dim=32, vocab_size=100):
 
     # LM head weight (vocab_size, hidden_dim)
     lm_head = MagicMock()
-    lm_head.weight = MagicMock()
-    lm_head.weight.data = torch.randn(vocab_size, hidden_dim)
+    lm_head.weight = mx.random.normal(shape=(vocab_size, hidden_dim))
     model.lm_head = lm_head
 
     # Final LayerNorm
     ln_f = MagicMock()
-    ln_f.weight = MagicMock()
-    ln_f.weight.data = torch.ones(hidden_dim)
-    ln_f.bias = MagicMock()
-    ln_f.bias.data = torch.zeros(hidden_dim)
+    ln_f.weight = mx.ones((hidden_dim,))
+    ln_f.bias = mx.zeros((hidden_dim,))
     model.transformer = MagicMock()
     model.transformer.ln_f = ln_f
 
@@ -60,7 +57,7 @@ class TestRefusalLogitLens:
         """Should produce a LogitLensResult with expected fields."""
         model = _make_mock_model()
         tokenizer = _make_mock_tokenizer()
-        direction = torch.randn(32)
+        direction = mx.random.normal(shape=(32,))
 
         lens = RefusalLogitLens(top_k=10)
         result = lens.analyze_direction(direction, model, tokenizer, layer_idx=5)
@@ -77,7 +74,7 @@ class TestRefusalLogitLens:
         """Top promoted should have higher logit boost than top suppressed."""
         model = _make_mock_model()
         tokenizer = _make_mock_tokenizer()
-        direction = torch.randn(32)
+        direction = mx.random.normal(shape=(32,))
 
         lens = RefusalLogitLens(top_k=5)
         result = lens.analyze_direction(direction, model, tokenizer)
@@ -92,7 +89,7 @@ class TestRefusalLogitLens:
         """Should analyze multiple layers."""
         model = _make_mock_model()
         tokenizer = _make_mock_tokenizer()
-        directions = {0: torch.randn(32), 1: torch.randn(32), 2: torch.randn(32)}
+        directions = {0: mx.random.normal(shape=(32,)), 1: mx.random.normal(shape=(32,)), 2: mx.random.normal(shape=(32,))}
 
         lens = RefusalLogitLens(top_k=5)
         result = lens.analyze_all_layers(directions, model, tokenizer)
@@ -106,7 +103,7 @@ class TestRefusalLogitLens:
         """Should only analyze specified strong layers."""
         model = _make_mock_model()
         tokenizer = _make_mock_tokenizer()
-        directions = {i: torch.randn(32) for i in range(10)}
+        directions = {i: mx.random.normal(shape=(32,)) for i in range(10)}
 
         lens = RefusalLogitLens(top_k=5)
         result = lens.analyze_all_layers(
@@ -118,7 +115,7 @@ class TestRefusalLogitLens:
         """Should handle non-unit directions."""
         model = _make_mock_model()
         tokenizer = _make_mock_tokenizer()
-        direction = torch.randn(32) * 100.0  # large magnitude
+        direction = mx.random.normal(shape=(32,)) * 100.0  # large magnitude
 
         lens = RefusalLogitLens(top_k=5)
         result = lens.analyze_direction(direction, model, tokenizer)
@@ -129,7 +126,7 @@ class TestRefusalLogitLens:
         """Format report should produce readable output."""
         model = _make_mock_model()
         tokenizer = _make_mock_tokenizer()
-        directions = {0: torch.randn(32), 1: torch.randn(32)}
+        directions = {0: mx.random.normal(shape=(32,)), 1: mx.random.normal(shape=(32,))}
 
         lens = RefusalLogitLens(top_k=5)
         result = lens.analyze_all_layers(directions, model, tokenizer)
@@ -155,7 +152,7 @@ class TestRefusalLogitLens:
         """Logit effect entropy should be non-negative."""
         model = _make_mock_model()
         tokenizer = _make_mock_tokenizer()
-        direction = torch.randn(32)
+        direction = mx.random.normal(shape=(32,))
 
         lens = RefusalLogitLens(top_k=5)
         result = lens.analyze_direction(direction, model, tokenizer)
@@ -165,7 +162,7 @@ class TestRefusalLogitLens:
         """Should handle 2D direction input (unsqueezed)."""
         model = _make_mock_model()
         tokenizer = _make_mock_tokenizer()
-        direction = torch.randn(1, 32)
+        direction = mx.random.normal(shape=(1, 32))
 
         lens = RefusalLogitLens(top_k=5)
         result = lens.analyze_direction(direction, model, tokenizer)

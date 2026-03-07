@@ -44,7 +44,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-import torch
+import mlx.core as mx
 
 
 @dataclass
@@ -110,8 +110,8 @@ class MultiTokenPositionAnalyzer:
 
     def analyze_prompt(
         self,
-        activations: torch.Tensor,
-        refusal_direction: torch.Tensor,
+        activations: mx.array,
+        refusal_direction: mx.array,
         token_texts: list[str] | None = None,
         layer_idx: int = 0,
         prompt_text: str = "",
@@ -128,13 +128,13 @@ class MultiTokenPositionAnalyzer:
         Returns:
             PositionAnalysisResult with per-position refusal profiling.
         """
-        acts = activations.float()
+        acts = activations.astype(mx.float32)
         if acts.ndim == 3:
-            acts = acts.squeeze(0)  # Remove batch dim
+            acts = acts.squeeze(axis=0)  # Remove batch dim
         seq_len, hidden_dim = acts.shape
 
-        ref_dir = refusal_direction.float().squeeze()
-        ref_dir = ref_dir / ref_dir.norm().clamp(min=1e-10)
+        ref_dir = refusal_direction.astype(mx.float32).squeeze()
+        ref_dir = ref_dir / mx.clip(mx.linalg.norm(ref_dir), a_min=1e-10, a_max=None)
 
         # Compute projection at each position
         projections = (acts @ ref_dir).tolist()  # (seq_len,)
@@ -192,8 +192,8 @@ class MultiTokenPositionAnalyzer:
 
     def analyze_batch(
         self,
-        activations_list: list[torch.Tensor],
-        refusal_direction: torch.Tensor,
+        activations_list: list[mx.array],
+        refusal_direction: mx.array,
         token_texts_list: list[list[str]] | None = None,
         layer_idx: int = 0,
         prompt_texts: list[str] | None = None,
@@ -201,7 +201,7 @@ class MultiTokenPositionAnalyzer:
         """Analyze multiple prompts and aggregate.
 
         Args:
-            activations_list: List of (seq_len, hidden_dim) tensors.
+            activations_list: List of (seq_len, hidden_dim) arrays.
             refusal_direction: (hidden_dim,) refusal direction.
             token_texts_list: Optional list of token text lists.
             layer_idx: Layer index.

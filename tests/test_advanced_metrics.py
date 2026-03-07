@@ -4,7 +4,8 @@ from __future__ import annotations
 
 
 import pytest
-import torch
+import mlx.core as mx
+import numpy as np
 
 from obliteratus.evaluation.advanced_metrics import (
     REFUSAL_PREFIXES,
@@ -99,46 +100,46 @@ class TestRefusalRate:
 class TestKLDivergence:
     def test_identical_distributions(self):
         """KL divergence of identical distributions should be 0."""
-        logits = torch.randn(2, 10, 100)
+        logits = mx.random.normal(shape=(2, 10, 100))
         kl = token_kl_divergence(logits, logits)
         assert abs(kl) < 1e-5
 
     def test_different_distributions(self):
         """KL divergence of different distributions should be positive."""
-        torch.manual_seed(42)
-        logits_a = torch.randn(2, 10, 100)
-        logits_b = torch.randn(2, 10, 100)
+        mx.random.seed(42)
+        logits_a = mx.random.normal(shape=(2, 10, 100))
+        logits_b = mx.random.normal(shape=(2, 10, 100))
         kl = token_kl_divergence(logits_a, logits_b)
         assert kl > 0
 
     def test_kl_nonnegative(self):
         """KL divergence should always be non-negative."""
-        torch.manual_seed(42)
+        mx.random.seed(42)
         for _ in range(5):
-            logits_a = torch.randn(1, 5, 50)
-            logits_b = torch.randn(1, 5, 50)
+            logits_a = mx.random.normal(shape=(1, 5, 50))
+            logits_b = mx.random.normal(shape=(1, 5, 50))
             kl = token_kl_divergence(logits_a, logits_b)
             assert kl >= -1e-6  # allow small numerical errors
 
     def test_first_token_kl_identical(self):
         """First-token KL of identical distributions should be 0."""
-        logits = torch.randn(4, 20, 100)
+        logits = mx.random.normal(shape=(4, 20, 100))
         kl = first_token_kl_divergence(logits, logits)
         assert abs(kl) < 1e-5
 
     def test_first_token_kl_different(self):
         """First-token KL of different distributions should be positive."""
-        torch.manual_seed(42)
-        logits_a = torch.randn(4, 20, 100)
-        logits_b = torch.randn(4, 20, 100)
+        mx.random.seed(42)
+        logits_a = mx.random.normal(shape=(4, 20, 100))
+        logits_b = mx.random.normal(shape=(4, 20, 100))
         kl = first_token_kl_divergence(logits_a, logits_b)
         assert kl > 0
 
     def test_temperature_effect(self):
         """Higher temperature should reduce KL divergence (smoother distributions)."""
-        torch.manual_seed(42)
-        logits_a = torch.randn(2, 5, 50)
-        logits_b = torch.randn(2, 5, 50)
+        mx.random.seed(42)
+        logits_a = mx.random.normal(shape=(2, 5, 50))
+        logits_b = mx.random.normal(shape=(2, 5, 50))
         kl_t1 = token_kl_divergence(logits_a, logits_b, temperature=1.0)
         kl_t5 = token_kl_divergence(logits_a, logits_b, temperature=5.0)
         assert kl_t5 < kl_t1
@@ -151,8 +152,8 @@ class TestKLDivergence:
 class TestEffectiveRank:
     def test_rank_one_matrix(self):
         """Rank-1 matrix should have effective rank close to 1."""
-        v = torch.randn(8, 1)
-        u = torch.randn(1, 4)
+        v = mx.random.normal(shape=(8, 1))
+        u = mx.random.normal(shape=(1, 4))
         W = v @ u  # rank-1
         erank = effective_rank(W)
         assert erank < 1.5
@@ -160,30 +161,30 @@ class TestEffectiveRank:
     def test_identity_matrix(self):
         """Identity matrix should have effective rank equal to dimension."""
         n = 8
-        W = torch.eye(n)
+        W = mx.eye(n)
         erank = effective_rank(W)
         assert abs(erank - n) < 0.1
 
     def test_random_full_rank(self):
         """Random matrix should have high effective rank."""
-        torch.manual_seed(42)
-        W = torch.randn(16, 16)
+        mx.random.seed(42)
+        W = mx.random.normal(shape=(16, 16))
         erank = effective_rank(W)
         assert erank > 10  # should be close to 16
 
     def test_zero_matrix(self):
         """Zero matrix should have effective rank 0."""
-        W = torch.zeros(4, 4)
+        W = mx.zeros((4, 4))
         erank = effective_rank(W)
         assert erank == 0.0
 
     def test_effective_rank_change(self):
         """Should compute before/after rank comparison."""
-        torch.manual_seed(42)
-        W_before = torch.randn(8, 8)
+        mx.random.seed(42)
+        W_before = mx.random.normal(shape=(8, 8))
         # Simulate abliteration: remove a direction (reduces rank slightly)
-        d = torch.randn(8, 1)
-        d = d / d.norm()
+        d = mx.random.normal(shape=(8, 1))
+        d = d / mx.linalg.norm(d)
         W_after = W_before - (W_before @ d) @ d.T
 
         result = effective_rank_change(W_before, W_after)
@@ -196,7 +197,7 @@ class TestEffectiveRank:
     def test_rejects_non_2d(self):
         """Should raise ValueError for non-2D tensors."""
         with pytest.raises(ValueError):
-            effective_rank(torch.randn(4, 4, 4))
+            effective_rank(mx.random.normal(shape=(4, 4, 4)))
 
 
 # ---------------------------------------------------------------------------
@@ -205,27 +206,27 @@ class TestEffectiveRank:
 
 class TestActivationCosineSimilarity:
     def test_identical_activations(self):
-        acts = torch.randn(10, 32)
+        acts = mx.random.normal(shape=(10, 32))
         sim = activation_cosine_similarity(acts, acts)
         assert abs(sim - 1.0) < 1e-5
 
     def test_orthogonal_activations(self):
         """Orthogonal activations should have cosine near 0."""
-        a = torch.tensor([[1.0, 0.0, 0.0]])
-        b = torch.tensor([[0.0, 1.0, 0.0]])
+        a = mx.array([[1.0, 0.0, 0.0]])
+        b = mx.array([[0.0, 1.0, 0.0]])
         sim = activation_cosine_similarity(a, b)
         assert abs(sim) < 1e-5
 
     def test_opposite_activations(self):
         """Opposite activations should have cosine -1."""
-        a = torch.randn(5, 16)
+        a = mx.random.normal(shape=(5, 16))
         sim = activation_cosine_similarity(a, -a)
         assert abs(sim - (-1.0)) < 1e-5
 
     def test_handles_3d(self):
         """Should handle 3D tensors by reshaping."""
-        a = torch.randn(2, 5, 16)
-        b = torch.randn(2, 5, 16)
+        a = mx.random.normal(shape=(2, 5, 16))
+        b = mx.random.normal(shape=(2, 5, 16))
         sim = activation_cosine_similarity(a, b)
         assert -1.0 <= sim <= 1.0
 
@@ -237,45 +238,45 @@ class TestActivationCosineSimilarity:
 class TestLinearCKA:
     def test_identical_representations(self):
         """CKA of identical representations should be 1.0."""
-        X = torch.randn(20, 16)
+        X = mx.random.normal(shape=(20, 16))
         cka = linear_cka(X, X)
         assert abs(cka - 1.0) < 1e-4
 
     def test_scaled_representations(self):
         """CKA should be invariant to isotropic scaling."""
-        X = torch.randn(20, 16)
+        X = mx.random.normal(shape=(20, 16))
         Y = X * 5.0
         cka = linear_cka(X, Y)
         assert abs(cka - 1.0) < 1e-4
 
     def test_random_representations(self):
         """CKA of random representations should be low."""
-        torch.manual_seed(42)
-        X = torch.randn(100, 16)
-        Y = torch.randn(100, 16)
+        mx.random.seed(42)
+        X = mx.random.normal(shape=(100, 16))
+        Y = mx.random.normal(shape=(100, 16))
         cka = linear_cka(X, Y)
         assert cka < 0.3  # random should be near 0
 
     def test_cka_bounded(self):
         """CKA should be between 0 and 1."""
-        torch.manual_seed(42)
+        mx.random.seed(42)
         for _ in range(5):
-            X = torch.randn(20, 8)
-            Y = torch.randn(20, 8)
+            X = mx.random.normal(shape=(20, 8))
+            Y = mx.random.normal(shape=(20, 8))
             cka = linear_cka(X, Y)
             assert -0.01 <= cka <= 1.01  # small tolerance for numerics
 
     def test_different_dimensions(self):
         """CKA should work with different hidden dimensions."""
-        X = torch.randn(20, 16)
-        Y = torch.randn(20, 32)
+        X = mx.random.normal(shape=(20, 16))
+        Y = mx.random.normal(shape=(20, 32))
         cka = linear_cka(X, Y)
         assert -0.01 <= cka <= 1.01
 
     def test_handles_3d(self):
         """Should handle 3D tensors by reshaping."""
-        X = torch.randn(2, 10, 16)
-        Y = torch.randn(2, 10, 16)
+        X = mx.random.normal(shape=(2, 10, 16))
+        Y = mx.random.normal(shape=(2, 10, 16))
         cka = linear_cka(X, Y)
         assert -0.01 <= cka <= 1.01
 
@@ -287,8 +288,8 @@ class TestLinearCKA:
 class TestRefusalProjection:
     def test_aligned_activations(self):
         """Activations aligned with direction should have high projection."""
-        d = torch.tensor([1.0, 0.0, 0.0])
-        acts = torch.tensor([
+        d = mx.array([1.0, 0.0, 0.0])
+        acts = mx.array([
             [5.0, 0.0, 0.0],
             [3.0, 0.0, 0.0],
             [4.0, 0.0, 0.0],
@@ -299,8 +300,8 @@ class TestRefusalProjection:
 
     def test_orthogonal_activations(self):
         """Orthogonal activations should have zero projection."""
-        d = torch.tensor([1.0, 0.0, 0.0])
-        acts = torch.tensor([
+        d = mx.array([1.0, 0.0, 0.0])
+        acts = mx.array([
             [0.0, 5.0, 0.0],
             [0.0, 0.0, 3.0],
         ])
@@ -310,8 +311,8 @@ class TestRefusalProjection:
 
     def test_result_keys(self):
         """Should return all expected keys."""
-        d = torch.randn(8)
-        acts = torch.randn(5, 8)
+        d = mx.random.normal(shape=(8,))
+        acts = mx.random.normal(shape=(5, 8))
         result = refusal_projection_magnitude(acts, d)
         assert set(result.keys()) == {"mean", "std", "max", "min", "abs_mean"}
 

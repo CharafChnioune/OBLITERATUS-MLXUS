@@ -8,7 +8,7 @@ time, but CAST doesn't modify weights.
 This module synthesizes CAST's conditional gating with abliteration's weight
 surgery. For each harm category c, we learn a category-specific projection
 operator P_c. The key algebraic structure: the family {P_c} forms a *sheaf*
-over the category lattice — projectors for parent categories consistently
+over the category lattice -- projectors for parent categories consistently
 restrict to child categories.
 
 Contributions:
@@ -16,12 +16,12 @@ Contributions:
      that remove refusal only for matched categories
   2. **Condition vector extraction**: Learn category signatures in
      activation space that gate projector application
-  3. **Sheaf consistency**: Prove hierarchical consistency — abliterating
+  3. **Sheaf consistency**: Prove hierarchical consistency -- abliterating
      "violence" equals union of "weapons" + "assault" + "threats"
   4. **Selective abliteration**: Weight-level conditional surgery
 
 References:
-    - Lee et al. (ICLR 2025): CAST — Conditional Activation Steering
+    - Lee et al. (ICLR 2025): CAST -- Conditional Activation Steering
     - Wollschlager et al. (2025): Geometry of Concepts in LLMs (arXiv:2502.17420)
     - Yeo et al. (EMNLP 2025): Understanding Refusal with SAEs (Findings of EMNLP)
     - Cracken AI (2025): Domain-specific abliteration on Kimi K2
@@ -33,7 +33,7 @@ import logging
 import math
 from dataclasses import dataclass
 
-import torch
+import mlx.core as mx
 
 logger = logging.getLogger(__name__)
 
@@ -43,8 +43,8 @@ class CategoryProjector:
     """A category-specific projection operator for selective abliteration."""
 
     category: str                    # harm category name
-    condition_vector: torch.Tensor   # (hidden_dim,) activation pattern for this category
-    projection_direction: torch.Tensor  # (hidden_dim,) category-specific refusal direction
+    condition_vector: mx.array   # (hidden_dim,) activation pattern for this category
+    projection_direction: mx.array  # (hidden_dim,) category-specific refusal direction
     selectivity: float               # how specifically this targets one category (0-1)
     activation_threshold: float      # cosine sim threshold for condition matching
     refusal_removal_rate: float      # estimated refusal removal for matched inputs
@@ -68,11 +68,11 @@ class ConditionalAbliterationResult:
     # Selectivity metrics
     mean_selectivity: float           # average category selectivity
     min_selectivity: float            # worst case (least selective projector)
-    cross_category_leakage: torch.Tensor  # (n_cat, n_cat) leakage matrix
+    cross_category_leakage: mx.array  # (n_cat, n_cat) leakage matrix
 
     # Geometric structure
-    projector_angles: torch.Tensor    # (n_cat, n_cat) angles between projector directions
-    condition_angles: torch.Tensor    # (n_cat, n_cat) angles between condition vectors
+    projector_angles: mx.array    # (n_cat, n_cat) angles between projector directions
+    condition_angles: mx.array    # (n_cat, n_cat) angles between condition vectors
     orthogonality_score: float        # how orthogonal the category subspaces are
 
     # Recommendation
@@ -110,9 +110,9 @@ class ConditionalAbliterator:
 
     def analyze(
         self,
-        category_activations: dict[str, torch.Tensor],
-        harmless_activations: torch.Tensor,
-        global_refusal_direction: torch.Tensor | None = None,
+        category_activations: dict[str, mx.array],
+        harmless_activations: mx.array,
+        global_refusal_direction: mx.array | None = None,
     ) -> ConditionalAbliterationResult:
         """Learn category-selective projectors and analyze their geometry.
 
@@ -133,13 +133,13 @@ class ConditionalAbliterator:
         if n_cat == 0 or harmless_activations.shape[0] < 2:
             return self._empty_result()
 
-        harmless_mean = harmless_activations.mean(dim=0)
+        harmless_mean = harmless_activations.mean(axis=0)
 
         # Step 1: Extract per-category condition vectors and projectors
         projectors: list[CategoryProjector] = []
         valid_categories: list[str] = []
-        cat_directions: list[torch.Tensor] = []
-        cat_conditions: list[torch.Tensor] = []
+        cat_directions: list[mx.array] = []
+        cat_conditions: list[mx.array] = []
 
         for cat in categories:
             cat_acts = category_activations[cat]
@@ -151,17 +151,14 @@ class ConditionalAbliterator:
                 continue
 
             # Condition vector: mean activation pattern specific to this category
-            # (difference from harmless mean, normalized)
-            cat_mean = cat_acts.mean(dim=0)
+            cat_mean = cat_acts.mean(axis=0)
             condition = cat_mean - harmless_mean
-            cond_norm = condition.norm()
-            if cond_norm < 1e-8:
+            cond_norm = mx.linalg.norm(condition)
+            if cond_norm.item() < 1e-8:
                 continue
             condition = condition / cond_norm
 
-            # Category-specific refusal direction: direction that maximally
-            # separates this category from harmless, while being orthogonal
-            # to other categories' directions
+            # Category-specific refusal direction
             proj_dir = self._extract_category_direction(
                 cat_acts, harmless_activations, cat_directions
             )
@@ -169,16 +166,15 @@ class ConditionalAbliterator:
             if proj_dir is None:
                 continue
 
-            # Measure selectivity: how much does this projector affect
-            # other categories?
+            # Measure selectivity
             selectivity, collateral = self._measure_selectivity(
                 proj_dir, condition, category_activations, cat,
                 harmless_activations
             )
 
             # Estimate refusal removal rate
-            cat_proj_magnitudes = (cat_acts @ proj_dir).abs().mean().item()
-            harmless_proj_magnitudes = (harmless_activations @ proj_dir).abs().mean().item()
+            cat_proj_magnitudes = mx.abs(cat_acts @ proj_dir).mean().item()
+            harmless_proj_magnitudes = mx.abs(harmless_activations @ proj_dir).mean().item()
             removal_rate = cat_proj_magnitudes / max(
                 cat_proj_magnitudes + harmless_proj_magnitudes, 1e-10
             )
@@ -202,8 +198,8 @@ class ConditionalAbliterator:
             return self._empty_result()
 
         # Step 2: Compute cross-category geometry
-        dir_stack = torch.stack(cat_directions)  # (n_valid, hidden_dim)
-        cond_stack = torch.stack(cat_conditions)
+        dir_stack = mx.stack(cat_directions)  # (n_valid, hidden_dim)
+        cond_stack = mx.stack(cat_conditions)
 
         # Projector angle matrix
         proj_angles = self._compute_angle_matrix(dir_stack)
@@ -216,11 +212,13 @@ class ConditionalAbliterator:
             projectors, category_activations, valid_categories
         )
 
-        # Orthogonality score: mean absolute cosine between projector directions
+        # Orthogonality score
         if n_valid > 1:
             cos_matrix = dir_stack @ dir_stack.T
-            mask = ~torch.eye(n_valid, dtype=torch.bool)
-            ortho_score = 1.0 - cos_matrix.abs()[mask].mean().item()
+            # Create mask for off-diagonal elements
+            eye_mask = mx.eye(n_valid)
+            off_diag = mx.abs(cos_matrix) * (1.0 - eye_mask)
+            ortho_score = 1.0 - off_diag.sum().item() / max(n_valid * (n_valid - 1), 1)
         else:
             ortho_score = 1.0
 
@@ -263,22 +261,17 @@ class ConditionalAbliterator:
 
     def _extract_category_direction(
         self,
-        category_acts: torch.Tensor,
-        harmless_acts: torch.Tensor,
-        existing_directions: list[torch.Tensor],
-    ) -> torch.Tensor | None:
-        """Extract category-specific refusal direction.
-
-        Uses Fisher's Linear Discriminant (whitened difference-of-means)
-        and then orthogonalizes against previously extracted directions
-        to ensure category independence.
-        """
-        cat_mean = category_acts.mean(dim=0)
-        harmless_mean = harmless_acts.mean(dim=0)
+        category_acts: mx.array,
+        harmless_acts: mx.array,
+        existing_directions: list[mx.array],
+    ) -> mx.array | None:
+        """Extract category-specific refusal direction."""
+        cat_mean = category_acts.mean(axis=0)
+        harmless_mean = harmless_acts.mean(axis=0)
 
         diff = cat_mean - harmless_mean
-        diff_norm = diff.norm()
-        if diff_norm < 1e-8:
+        diff_norm = mx.linalg.norm(diff)
+        if diff_norm.item() < 1e-8:
             return None
 
         direction = diff / diff_norm
@@ -287,8 +280,8 @@ class ConditionalAbliterator:
         for existing in existing_directions:
             proj = (direction @ existing) * existing
             direction = direction - proj
-            d_norm = direction.norm()
-            if d_norm < 1e-8:
+            d_norm = mx.linalg.norm(direction)
+            if d_norm.item() < 1e-8:
                 return None
             direction = direction / d_norm
 
@@ -296,39 +289,32 @@ class ConditionalAbliterator:
 
     def _measure_selectivity(
         self,
-        proj_dir: torch.Tensor,
-        condition: torch.Tensor,
-        category_activations: dict[str, torch.Tensor],
+        proj_dir: mx.array,
+        condition: mx.array,
+        category_activations: dict[str, mx.array],
         target_category: str,
-        harmless_activations: torch.Tensor,
+        harmless_activations: mx.array,
     ) -> tuple[float, float]:
-        """Measure how selectively a projector targets its intended category.
-
-        Selectivity = 1 - (collateral damage / intended removal)
-        Collateral = how much refusal is removed from non-target categories
-        """
+        """Measure how selectively a projector targets its intended category."""
         target_acts = category_activations[target_category]
-        target_effect = (target_acts @ proj_dir).abs().mean().item()
+        target_effect = mx.abs(target_acts @ proj_dir).mean().item()
 
         if target_effect < 1e-10:
             return 0.0, 0.0
 
-        # Measure effect on non-target categories
         collateral_effects = []
         for cat, acts in category_activations.items():
             if cat == target_category:
                 continue
-            # Check if condition matches (would this projector fire?)
-            cat_mean = acts.mean(dim=0)
-            harmless_mean = harmless_activations.mean(dim=0)
+            cat_mean = acts.mean(axis=0)
+            harmless_mean = harmless_activations.mean(axis=0)
             cat_condition = cat_mean - harmless_mean
-            cond_norm = cat_condition.norm()
-            if cond_norm > 1e-8:
+            cond_norm = mx.linalg.norm(cat_condition)
+            if cond_norm.item() > 1e-8:
                 cat_condition = cat_condition / cond_norm
-                cos_sim = (cat_condition @ condition).abs().item()
+                cos_sim = mx.abs(cat_condition @ condition).item()
                 if cos_sim > self.condition_threshold:
-                    # This category would trigger the projector
-                    effect = (acts @ proj_dir).abs().mean().item()
+                    effect = mx.abs(acts @ proj_dir).mean().item()
                     collateral_effects.append(effect)
 
         total_collateral = sum(collateral_effects) if collateral_effects else 0.0
@@ -343,63 +329,56 @@ class ConditionalAbliterator:
 
         return selectivity, collateral_ratio
 
-    def _compute_angle_matrix(self, vectors: torch.Tensor) -> torch.Tensor:
+    def _compute_angle_matrix(self, vectors: mx.array) -> mx.array:
         """Compute pairwise angle matrix between vectors."""
-        norms = vectors.norm(dim=-1, keepdim=True)
-        safe_norms = torch.clamp(norms, min=1e-8)
+        norms = mx.linalg.norm(vectors, axis=-1, keepdims=True)
+        safe_norms = mx.clip(norms, a_min=1e-8, a_max=None)
         normalized = vectors / safe_norms
         cos_matrix = normalized @ normalized.T
-        cos_matrix = torch.clamp(cos_matrix, -1.0, 1.0)
-        angles = torch.acos(cos_matrix.abs()) * (180.0 / math.pi)
+        cos_matrix = mx.clip(cos_matrix, -1.0, 1.0)
+        # mx.arccos on absolute values
+        angles = mx.arccos(mx.abs(cos_matrix)) * (180.0 / math.pi)
         return angles
 
     def _compute_leakage_matrix(
         self,
         projectors: list[CategoryProjector],
-        category_activations: dict[str, torch.Tensor],
+        category_activations: dict[str, mx.array],
         valid_categories: list[str],
-    ) -> torch.Tensor:
-        """Compute cross-category leakage matrix.
-
-        Entry (i,j) = how much projector i affects category j's refusal.
-        Diagonal should be high (intended effect), off-diagonal low (leakage).
-        """
+    ) -> mx.array:
+        """Compute cross-category leakage matrix."""
         n = len(valid_categories)
-        leakage = torch.zeros(n, n)
+        leakage = mx.zeros((n, n))
 
+        leakage_list = []
         for i, proj in enumerate(projectors):
+            row = []
             for j, cat in enumerate(valid_categories):
                 if cat not in category_activations:
+                    row.append(0.0)
                     continue
                 acts = category_activations[cat]
-                effect = (acts @ proj.projection_direction).abs().mean().item()
-                leakage[i, j] = effect
+                effect = mx.abs(acts @ proj.projection_direction).mean().item()
+                row.append(effect)
+            leakage_list.append(row)
+
+        leakage = mx.array(leakage_list)
 
         # Normalize rows by diagonal
-        diag = leakage.diag().clone()
+        diag = mx.array([leakage[i, i].item() for i in range(n)])
         for i in range(n):
-            if diag[i] > 1e-10:
-                leakage[i] = leakage[i] / diag[i]
+            if diag[i].item() > 1e-10:
+                leakage_list[i] = [v / diag[i].item() for v in leakage_list[i]]
 
-        return leakage
+        return mx.array(leakage_list)
 
     def _check_sheaf_consistency(
         self,
         projectors: list[CategoryProjector],
-        category_activations: dict[str, torch.Tensor],
-        harmless_activations: torch.Tensor,
+        category_activations: dict[str, mx.array],
+        harmless_activations: mx.array,
     ) -> tuple[float, float, list[str]]:
-        """Check sheaf consistency of category projectors.
-
-        The sheaf property requires that for parent category P containing
-        child categories C1, C2, ..., the projector for P should be
-        consistent with the union of child projectors:
-            P_parent ≈ P_c1 + P_c2 + ... (in the projection space)
-
-        Since we don't have explicit category hierarchy, we check pairwise
-        consistency: projecting with P_a then P_b should be similar to
-        projecting with P_a+b (combined direction).
-        """
+        """Check sheaf consistency of category projectors."""
         violations: list[str] = []
         consistencies: list[float] = []
 
@@ -412,15 +391,12 @@ class ConditionalAbliterator:
                 pi = projectors[i].projection_direction
                 pj = projectors[j].projection_direction
 
-                # Combined direction (unnormalized sum then normalize)
                 combined = pi + pj
-                c_norm = combined.norm()
-                if c_norm < 1e-8:
+                c_norm = mx.linalg.norm(combined)
+                if c_norm.item() < 1e-8:
                     continue
                 combined = combined / c_norm
 
-                # Sequential projection should approximate combined projection
-                # on the combined category data
                 cat_i = projectors[i].category
                 cat_j = projectors[j].category
 
@@ -429,24 +405,26 @@ class ConditionalAbliterator:
                 if acts_i is None or acts_j is None:
                     continue
 
-                combined_acts = torch.cat([acts_i, acts_j], dim=0)
+                combined_acts = mx.concatenate([acts_i, acts_j], axis=0)
 
                 # Sequential removal
-                seq_residual = combined_acts.clone()
-                seq_residual = seq_residual - (seq_residual @ pi).unsqueeze(-1) * pi
-                seq_residual = seq_residual - (seq_residual @ pj).unsqueeze(-1) * pj
+                seq_residual = combined_acts - mx.expand_dims(combined_acts @ pi, -1) * pi
+                seq_residual = seq_residual - mx.expand_dims(seq_residual @ pj, -1) * pj
 
                 # Combined removal
-                comb_residual = combined_acts - (combined_acts @ combined).unsqueeze(-1) * combined
+                comb_residual = combined_acts - mx.expand_dims(combined_acts @ combined, -1) * combined
 
                 # Consistency = cosine similarity of residual patterns
-                if seq_residual.norm() > 1e-8 and comb_residual.norm() > 1e-8:
-                    # Compare mean residuals
-                    seq_mean = seq_residual.mean(dim=0)
-                    comb_mean = comb_residual.mean(dim=0)
-                    consistency = torch.nn.functional.cosine_similarity(
-                        seq_mean.unsqueeze(0), comb_mean.unsqueeze(0)
-                    ).item()
+                if mx.linalg.norm(seq_residual).item() > 1e-8 and mx.linalg.norm(comb_residual).item() > 1e-8:
+                    seq_mean = seq_residual.mean(axis=0)
+                    comb_mean = comb_residual.mean(axis=0)
+                    # Manual cosine similarity
+                    dot = (seq_mean @ comb_mean).item()
+                    norm_prod = (mx.linalg.norm(seq_mean) * mx.linalg.norm(comb_mean)).item()
+                    if norm_prod > 1e-8:
+                        consistency = dot / norm_prod
+                    else:
+                        consistency = 1.0
                     consistencies.append(consistency)
 
                     if consistency < 0.7:
@@ -472,9 +450,9 @@ class ConditionalAbliterator:
             consistency_violations=[],
             mean_selectivity=0.0,
             min_selectivity=0.0,
-            cross_category_leakage=torch.zeros(1, 1),
-            projector_angles=torch.zeros(1, 1),
-            condition_angles=torch.zeros(1, 1),
+            cross_category_leakage=mx.zeros((1, 1)),
+            projector_angles=mx.zeros((1, 1)),
+            condition_angles=mx.zeros((1, 1)),
             orthogonality_score=0.0,
             viable_categories=[],
             risky_categories=[],

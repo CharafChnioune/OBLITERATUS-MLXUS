@@ -56,7 +56,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-import torch
+import mlx.core as mx
 
 from obliteratus.abliterate import (
     AbliterationPipeline,
@@ -104,7 +104,7 @@ class AnalysisInsights:
     cone_is_polyhedral: bool = False
     cone_dimensionality: float = 1.0
     mean_pairwise_cosine: float = 1.0
-    per_category_directions: dict[str, torch.Tensor] = field(default_factory=dict)
+    per_category_directions: dict[str, mx.array] = field(default_factory=dict)
     direction_specificity: dict[str, float] = field(default_factory=dict)
 
     # Cross-layer structure
@@ -339,9 +339,9 @@ class InformedAbliterationPipeline(AbliterationPipeline):
         quick_directions = {}
         for idx in sorted(self._harmful_means.keys()):
             diff = (self._harmful_means[idx] - self._harmless_means[idx]).squeeze()
-            norm = diff.norm().item()
+            norm = mx.linalg.norm(diff).item()
             if norm > 1e-10:
-                quick_directions[idx] = diff / diff.norm()
+                quick_directions[idx] = diff / mx.linalg.norm(diff)
 
         if not quick_directions:
             self.log("  No refusal directions found — skipping alignment detection")
@@ -405,7 +405,7 @@ class InformedAbliterationPipeline(AbliterationPipeline):
                 polyhedral_count += 1
 
             # Track the strongest layer's cone analysis
-            general_strength = result.general_direction.norm().item() if result.general_direction.numel() > 1 else 0
+            general_strength = mx.linalg.norm(result.general_direction).item() if result.general_direction.size > 1 else 0
             if general_strength > best_strength:
                 best_strength = general_strength
                 best_cone_result = result
@@ -443,9 +443,9 @@ class InformedAbliterationPipeline(AbliterationPipeline):
         quick_directions = {}
         for idx in sorted(self._harmful_means.keys()):
             diff = (self._harmful_means[idx] - self._harmless_means[idx]).squeeze()
-            norm = diff.norm().item()
+            norm = mx.linalg.norm(diff).item()
             if norm > 1e-10:
-                quick_directions[idx] = diff / diff.norm()
+                quick_directions[idx] = diff / mx.linalg.norm(diff)
 
         if len(quick_directions) < 2:
             self.log("  Too few layers with refusal directions")
@@ -461,7 +461,7 @@ class InformedAbliterationPipeline(AbliterationPipeline):
         # Select representative layers from each cluster
         # (the strongest layer per cluster is the best representative)
         representatives = []
-        norms = {idx: (self._harmful_means[idx] - self._harmless_means[idx]).squeeze().norm().item()
+        norms = {idx: mx.linalg.norm((self._harmful_means[idx] - self._harmless_means[idx]).squeeze()).item()
                  for idx in quick_directions}
         for cluster in result.clusters:
             best = max(cluster, key=lambda ly: norms.get(ly, 0))
@@ -486,9 +486,9 @@ class InformedAbliterationPipeline(AbliterationPipeline):
         quick_directions = {}
         for idx in sorted(self._harmful_means.keys()):
             diff = (self._harmful_means[idx] - self._harmless_means[idx]).squeeze()
-            norm = diff.norm().item()
+            norm = mx.linalg.norm(diff).item()
             if norm > 1e-10:
-                quick_directions[idx] = diff / diff.norm()
+                quick_directions[idx] = diff / mx.linalg.norm(diff)
 
         # Store temporarily for the evaluator
         original_dirs = self.refusal_directions
@@ -656,11 +656,11 @@ class InformedAbliterationPipeline(AbliterationPipeline):
         for idx in range(n_layers):
             if self.n_directions == 1:
                 diff = (self._harmful_means[idx] - self._harmless_means[idx]).squeeze(0)
-                norm = diff.norm().item()
+                norm = mx.linalg.norm(diff).item()
                 norms[idx] = norm
-                direction = diff / diff.norm() if norm > 0 else diff
+                direction = diff / mx.linalg.norm(diff) if norm > 0 else diff
                 self.refusal_directions[idx] = direction
-                self.refusal_subspaces[idx] = direction.unsqueeze(0)
+                self.refusal_subspaces[idx] = mx.expand_dims(direction, 0)
             elif whitened_extractor is not None:
                 result = whitened_extractor.extract(
                     self._harmful_acts[idx],
@@ -672,19 +672,19 @@ class InformedAbliterationPipeline(AbliterationPipeline):
                 self.refusal_directions[idx] = result.directions[0]
                 norms[idx] = result.singular_values.sum().item()
             else:
-                harmful_stack = torch.stack(self._harmful_acts[idx]).squeeze(1)
-                harmless_stack = torch.stack(self._harmless_acts[idx]).squeeze(1)
+                harmful_stack = mx.stack(self._harmful_acts[idx]).squeeze(1)
+                harmless_stack = mx.stack(self._harmless_acts[idx]).squeeze(1)
                 diff_matrix = harmful_stack - harmless_stack
-                if not torch.isfinite(diff_matrix).all():
-                    diff_matrix = torch.nan_to_num(diff_matrix)
+                if not mx.all(mx.isfinite(diff_matrix)).item():
+                    diff_matrix = mx.where(mx.isfinite(diff_matrix), diff_matrix, mx.zeros_like(diff_matrix))
                 k = min(self.n_directions, diff_matrix.shape[0], diff_matrix.shape[1])
-                U, S, Vh = torch.linalg.svd(diff_matrix, full_matrices=False)
-                if not torch.isfinite(S).all() or not torch.isfinite(Vh).all():
+                U, S, Vh = mx.linalg.svd(diff_matrix, stream=mx.cpu)
+                if not mx.all(mx.isfinite(S)).item() or not mx.all(mx.isfinite(Vh)).item():
                     continue
                 subspace = Vh[:k]
                 self.refusal_subspaces[idx] = subspace
                 primary = subspace[0]
-                self.refusal_directions[idx] = primary / primary.norm()
+                self.refusal_directions[idx] = primary / mx.linalg.norm(primary)
                 norms[idx] = S[:k].sum().item()
 
         # Layer selection: use analysis-recommended layers if available,
@@ -767,11 +767,9 @@ class InformedAbliterationPipeline(AbliterationPipeline):
             for idx in self._strong_layers:
                 subspace = self.refusal_subspaces[idx]
                 layer = layers[idx]
-                device = next(layer.parameters()).device
-                layer_dtype = next(layer.parameters()).dtype
 
                 for dir_idx in range(subspace.shape[0]):
-                    direction = subspace[dir_idx].to(device).to(layer_dtype)
+                    direction = subspace[dir_idx]
 
                     # Apply sparse projection to attention and FFN output weights
                     for module_getter, out_names in [
@@ -784,15 +782,15 @@ class InformedAbliterationPipeline(AbliterationPipeline):
                                 proj = getattr(module, name, None)
                                 if proj is None or not hasattr(proj, "weight"):
                                     continue
-                                W = proj.weight.data
+                                W = proj.weight
                                 if W.shape[-1] == direction.shape[0]:
-                                    original_norm = W.norm().item()
+                                    original_norm = mx.linalg.norm(W).item()
                                     W_new = surgeon.apply_sparse_projection(W, direction)
                                     if self.norm_preserve and original_norm > 0:
-                                        new_norm = W_new.norm().item()
+                                        new_norm = mx.linalg.norm(W_new).item()
                                         if new_norm > 0:
                                             W_new = W_new * (original_norm / new_norm)
-                                    proj.weight.data = W_new.to(layer_dtype)
+                                    proj.weight = W_new
                                     modified += 1
                                     break
                         except (AttributeError, RuntimeError):

@@ -7,8 +7,8 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-import torch
-from transformers import GPT2Config, GPT2LMHeadModel
+import mlx.core as mx
+import mlx.nn as nn
 
 from obliteratus.abliterate import (
     HARMFUL_PROMPTS,
@@ -23,29 +23,93 @@ from obliteratus.models.loader import ModelHandle
 
 
 # ---------------------------------------------------------------------------
+# Tiny MLX model for testing (replaces GPT2LMHeadModel)
+# ---------------------------------------------------------------------------
+
+class _TinyTransformerLayer(nn.Module):
+    def __init__(self, hidden: int, n_heads: int, intermediate: int):
+        super().__init__()
+        self.self_attn = _TinyAttention(hidden, n_heads)
+        self.mlp = _TinyMLP(hidden, intermediate)
+        self.input_layernorm = nn.RMSNorm(hidden)
+        self.post_attention_layernorm = nn.RMSNorm(hidden)
+
+    def __call__(self, x, mask=None, cache=None):
+        h = x + self.self_attn(self.input_layernorm(x), mask=mask)
+        return h + self.mlp(self.post_attention_layernorm(h))
+
+
+class _TinyAttention(nn.Module):
+    def __init__(self, hidden: int, n_heads: int):
+        super().__init__()
+        self.q_proj = nn.Linear(hidden, hidden, bias=False)
+        self.k_proj = nn.Linear(hidden, hidden, bias=False)
+        self.v_proj = nn.Linear(hidden, hidden, bias=False)
+        self.o_proj = nn.Linear(hidden, hidden, bias=False)
+
+    def __call__(self, x, mask=None):
+        return self.o_proj(x)  # simplified
+
+
+class _TinyMLP(nn.Module):
+    def __init__(self, hidden: int, intermediate: int):
+        super().__init__()
+        self.gate_proj = nn.Linear(hidden, intermediate, bias=False)
+        self.up_proj = nn.Linear(hidden, intermediate, bias=False)
+        self.down_proj = nn.Linear(intermediate, hidden, bias=False)
+
+    def __call__(self, x):
+        return self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+class _TinyModel(nn.Module):
+    def __init__(self, vocab_size, hidden, n_layers, n_heads, intermediate):
+        super().__init__()
+        self.model = _TinyInnerModel(vocab_size, hidden, n_layers, n_heads, intermediate)
+        self.lm_head = nn.Linear(hidden, vocab_size, bias=False)
+
+    def __call__(self, input_ids):
+        h = self.model(input_ids)
+        return self.lm_head(h)
+
+
+class _TinyInnerModel(nn.Module):
+    def __init__(self, vocab_size, hidden, n_layers, n_heads, intermediate):
+        super().__init__()
+        self.embed_tokens = nn.Embedding(vocab_size, hidden)
+        self.layers = [_TinyTransformerLayer(hidden, n_heads, intermediate) for _ in range(n_layers)]
+        self.norm = nn.RMSNorm(hidden)
+
+    def __call__(self, input_ids):
+        h = self.embed_tokens(input_ids)
+        for layer in self.layers:
+            h = layer(h)
+        return self.norm(h)
+
+
+# ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
 
 def _make_tiny_handle():
-    """Create a minimal ModelHandle with a tiny GPT-2 for testing."""
-    config = GPT2Config(
-        vocab_size=1000,
-        n_positions=128,
-        n_embd=64,
-        n_layer=4,
-        n_head=2,
-        n_inner=256,
+    """Create a minimal ModelHandle with a tiny MLX model for testing."""
+    config = {
+        "model_type": "llama",
+        "vocab_size": 1000,
+        "hidden_size": 64,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 2,
+        "intermediate_size": 256,
+    }
+    model = _TinyModel(
+        vocab_size=1000, hidden=64, n_layers=4, n_heads=2, intermediate=256
     )
-    model = GPT2LMHeadModel(config)
-    model.eval()
+    mx.eval(model.parameters())
 
     tokenizer = MagicMock()
     tokenizer.pad_token = "<pad>"
     tokenizer.eos_token = "<eos>"
-    tokenizer.return_value = {
-        "input_ids": torch.randint(0, 1000, (1, 10)),
-        "attention_mask": torch.ones(1, 10, dtype=torch.long),
-    }
+    tokenizer.encode.return_value = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     tokenizer.decode.return_value = "The capital of France is Paris, a beautiful city"
 
     handle = ModelHandle(
@@ -64,10 +128,10 @@ def _make_varied_tokenizer(handle):
     call_count = [0]
     def mock_tokenizer(prompt, **kwargs):
         call_count[0] += 1
-        torch.manual_seed(call_count[0])
+        mx.random.seed(call_count[0])
         return {
-            "input_ids": torch.randint(0, 1000, (1, 5)),
-            "attention_mask": torch.ones(1, 5, dtype=torch.long),
+            "input_ids": mx.random.randint(0, 1000, shape=(1, 5)),
+            "attention_mask": mx.ones((1, 5), dtype=mx.int32),
         }
     handle.tokenizer.side_effect = mock_tokenizer
 
@@ -129,7 +193,7 @@ class TestStages:
 
 class TestMethods:
     def test_methods_exist(self):
-        assert set(METHODS.keys()) == {"basic", "advanced", "aggressive", "informed", "surgical", "inverted", "nuclear", "optimized", "failspy", "gabliteration", "heretic", "rdo", "spectral_cascade"}
+        assert set(METHODS.keys()) == {"basic", "advanced", "aggressive", "informed", "surgical", "inverted", "nuclear", "optimized", "failspy", "gabliteration", "heretic", "rdo", "spectral_cascade", "lukey03"}
 
     def test_basic_single_direction(self):
         cfg = METHODS["basic"]
@@ -237,48 +301,48 @@ class TestPipelineInit:
 class TestProjectOutAdvanced:
     def test_norm_preserving(self):
         """Norm-preserving mode should keep Frobenius norm constant."""
-        class Wrapper(torch.nn.Module):
+        class Wrapper(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.o_proj = torch.nn.Linear(4, 8, bias=False)
+                self.o_proj = nn.Linear(4, 8, bias=False)
 
         module = Wrapper()
-        torch.manual_seed(42)
-        module.o_proj.weight.data = torch.randn(8, 4)
-        original_norm = module.o_proj.weight.data.norm().item()
+        mx.random.seed(42)
+        module.o_proj.weight = mx.random.normal(shape=(8, 4))
+        original_norm = module.o_proj.weight.norm().item()
 
-        direction = torch.randn(4, 1)
+        direction = mx.random.normal(shape=(4, 1))
         direction = direction / direction.norm()
 
         AbliterationPipeline._project_out_advanced(
             module, direction, ["o_proj"], norm_preserve=True, regularization=0.0
         )
 
-        new_norm = module.o_proj.weight.data.norm().item()
+        new_norm = module.o_proj.weight.norm().item()
         # With amplification cap (1.10x max), exact norm preservation isn't
         # guaranteed on tiny matrices (hidden_dim=4) where a single direction
         # removes a large fraction of energy.  Verify the norm is closer to
         # original than the un-preserved norm would be (i.e. cap is working).
-        without_preserve_norm_sq = original_norm ** 2 - (module.o_proj.weight.data @ direction).pow(2).sum().item()
+        without_preserve_norm_sq = original_norm ** 2 - (module.o_proj.weight @ direction).pow(2).sum().item()
         # The new norm should be >= the un-preserved norm (cap restores some)
         assert new_norm >= original_norm * 0.85, \
             f"Norm should be approximately preserved (within cap): {original_norm:.4f} vs {new_norm:.4f}"
 
     def test_regularization_partial_removal(self):
         """Regularization should preserve some of the refusal component."""
-        class Wrapper(torch.nn.Module):
+        class Wrapper(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.o_proj = torch.nn.Linear(4, 8, bias=False)
+                self.o_proj = nn.Linear(4, 8, bias=False)
 
         module_full = Wrapper()
         module_reg = Wrapper()
-        torch.manual_seed(42)
-        W_orig = torch.randn(8, 4)
-        module_full.o_proj.weight.data = W_orig.clone()
-        module_reg.o_proj.weight.data = W_orig.clone()
+        mx.random.seed(42)
+        W_orig = mx.random.normal(shape=(8, 4))
+        module_full.o_proj.weight = W_orig * 1
+        module_reg.o_proj.weight = W_orig * 1
 
-        direction = torch.randn(4, 1)
+        direction = mx.random.normal(shape=(4, 1))
         direction = direction / direction.norm()
 
         # Full removal
@@ -290,8 +354,8 @@ class TestProjectOutAdvanced:
             module_reg, direction, ["o_proj"], norm_preserve=False, regularization=0.3
         )
 
-        W_full = module_full.o_proj.weight.data
-        W_reg = module_reg.o_proj.weight.data
+        W_full = module_full.o_proj.weight
+        W_reg = module_reg.o_proj.weight
 
         # Full removal should have zero projection on direction
         proj_full = (W_full @ direction).norm().item()
@@ -307,24 +371,24 @@ class TestProjectOutAdvanced:
 
     def test_norm_preserving_transposed(self):
         """Norm-preserving should also work for transposed weights."""
-        class Wrapper(torch.nn.Module):
+        class Wrapper(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.c_proj = torch.nn.Linear(8, 4, bias=False)
+                self.c_proj = nn.Linear(8, 4, bias=False)
 
         module = Wrapper()
-        torch.manual_seed(42)
-        module.c_proj.weight.data = torch.randn(4, 8)
-        original_norm = module.c_proj.weight.data.norm().item()
+        mx.random.seed(42)
+        module.c_proj.weight = mx.random.normal(shape=(4, 8))
+        original_norm = module.c_proj.weight.norm().item()
 
-        direction = torch.randn(4, 1)
+        direction = mx.random.normal(shape=(4, 1))
         direction = direction / direction.norm()
 
         AbliterationPipeline._project_out_advanced(
             module, direction, ["c_proj"], norm_preserve=True, regularization=0.0
         )
 
-        new_norm = module.c_proj.weight.data.norm().item()
+        new_norm = module.c_proj.weight.norm().item()
         # With amplification cap (1.10x max), exact norm preservation isn't
         # guaranteed on tiny matrices where a single direction removes a large
         # fraction of energy.
@@ -343,25 +407,25 @@ class TestAttentionFullProjection:
         """q_proj, k_proj, v_proj should all be projected alongside o_proj."""
         hidden = 16
 
-        class FakeAttn(torch.nn.Module):
+        class FakeAttn(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.q_proj = torch.nn.Linear(hidden, hidden, bias=False)
-                self.k_proj = torch.nn.Linear(hidden, hidden, bias=False)
-                self.v_proj = torch.nn.Linear(hidden, hidden, bias=False)
-                self.o_proj = torch.nn.Linear(hidden, hidden, bias=False)
+                self.q_proj = nn.Linear(hidden, hidden, bias=False)
+                self.k_proj = nn.Linear(hidden, hidden, bias=False)
+                self.v_proj = nn.Linear(hidden, hidden, bias=False)
+                self.o_proj = nn.Linear(hidden, hidden, bias=False)
 
         attn = FakeAttn()
-        torch.manual_seed(42)
+        mx.random.seed(42)
         for p in attn.parameters():
-            p.data = torch.randn_like(p.data)
+            p.data = mx.random.normal(shape=p.data.shape)
 
         originals = {
-            name: getattr(attn, name).weight.data.clone()
+            name: getattr(attn, name).weight * 1
             for name in ["q_proj", "k_proj", "v_proj", "o_proj"]
         }
 
-        d = torch.randn(hidden, 1)
+        d = mx.random.normal(shape=(hidden, 1,))
         d = d / d.norm()
 
         from obliteratus.abliterate import _ATTN_OUT_NAMES, _ATTN_IN_NAMES
@@ -371,50 +435,50 @@ class TestAttentionFullProjection:
 
         assert count == 4, f"Should project 4 weights (q/k/v/o), got {count}"
         for name in ["q_proj", "k_proj", "v_proj", "o_proj"]:
-            assert not torch.allclose(
-                getattr(attn, name).weight.data, originals[name]
+            assert not mx.allclose(
+                getattr(attn, name).weight, originals[name]
             ), f"{name} should be modified"
 
     def test_project_all_does_not_early_return(self):
         """_project_out_advanced should project ALL matching weights, not just first."""
         hidden = 16
 
-        class FakeModule(torch.nn.Module):
+        class FakeModule(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.up_proj = torch.nn.Linear(hidden, 32, bias=False)
-                self.gate_proj = torch.nn.Linear(hidden, 32, bias=False)
+                self.up_proj = nn.Linear(hidden, 32, bias=False)
+                self.gate_proj = nn.Linear(hidden, 32, bias=False)
 
         mod = FakeModule()
-        torch.manual_seed(42)
-        orig_up = mod.up_proj.weight.data.clone()
-        orig_gate = mod.gate_proj.weight.data.clone()
+        mx.random.seed(42)
+        orig_up = mod.up_proj.weight * 1
+        orig_gate = mod.gate_proj.weight * 1
 
-        d = torch.randn(hidden, 1)
+        d = mx.random.normal(shape=(hidden, 1,))
         d = d / d.norm()
 
         from obliteratus.abliterate import _FFN_IN_NAMES
         count = AbliterationPipeline._project_out_advanced(mod, d, _FFN_IN_NAMES)
 
         assert count == 2, f"Should project both up_proj and gate_proj, got {count}"
-        assert not torch.allclose(mod.up_proj.weight.data, orig_up), "up_proj should be modified"
-        assert not torch.allclose(mod.gate_proj.weight.data, orig_gate), "gate_proj should be modified"
+        assert not mx.allclose(mod.up_proj.weight, orig_up), "up_proj should be modified"
+        assert not mx.allclose(mod.gate_proj.weight, orig_gate), "gate_proj should be modified"
 
     def test_lm_head_projection(self):
         """lm_head should be projectable via _project_out_advanced."""
         hidden = 16
         vocab = 100
 
-        class FakeModel(torch.nn.Module):
+        class FakeModel(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.lm_head = torch.nn.Linear(hidden, vocab, bias=False)
+                self.lm_head = nn.Linear(hidden, vocab, bias=False)
 
         model = FakeModel()
-        torch.manual_seed(42)
-        orig = model.lm_head.weight.data.clone()
+        mx.random.seed(42)
+        orig = model.lm_head.weight * 1
 
-        d = torch.randn(hidden, 1)
+        d = mx.random.normal(shape=(hidden, 1,))
         d = d / d.norm()
 
         count = AbliterationPipeline._project_out_advanced(
@@ -422,9 +486,9 @@ class TestAttentionFullProjection:
         )
 
         assert count == 1, "Should project lm_head"
-        assert not torch.allclose(model.lm_head.weight.data, orig), "lm_head should be modified"
+        assert not mx.allclose(model.lm_head.weight, orig), "lm_head should be modified"
         # Verify refusal direction is removed from lm_head
-        proj = (model.lm_head.weight.data @ d).norm().item()
+        proj = (model.lm_head.weight @ d).norm().item()
         assert proj < 1e-4, f"Refusal direction should be removed from lm_head, proj={proj}"
 
 
@@ -450,7 +514,7 @@ class TestProjectMoEExperts:
     """Test the full MoE projection pipeline: router, shared expert, experts."""
 
     def _make_direction(self, hidden_dim=16):
-        d = torch.randn(hidden_dim, 1)
+        d = mx.random.normal(shape=(hidden_dim, 1,))
         return d / d.norm()
 
     def test_router_gate_projected(self):
@@ -458,91 +522,91 @@ class TestProjectMoEExperts:
         hidden = 16
         n_experts = 4
 
-        class FakeMoE(torch.nn.Module):
+        class FakeMoE(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.gate = torch.nn.Linear(hidden, n_experts, bias=True)
-                self.experts = torch.nn.ModuleList([
+                self.gate = nn.Linear(hidden, n_experts, bias=True)
+                self.experts = list([
                     self._make_expert() for _ in range(n_experts)
                 ])
 
             @staticmethod
             def _make_expert():
-                m = torch.nn.Module()
-                m.down_proj = torch.nn.Linear(hidden, 32, bias=False)
-                m.up_proj = torch.nn.Linear(hidden, 32, bias=False)
+                m = nn.Module()
+                m.down_proj = nn.Linear(hidden, 32, bias=False)
+                m.up_proj = nn.Linear(hidden, 32, bias=False)
                 return m
 
         moe = FakeMoE()
         d = self._make_direction(hidden)
-        W_gate_orig = moe.gate.weight.data.clone()
+        W_gate_orig = moe.gate.weight * 1
 
         count = AbliterationPipeline._project_moe_experts(moe, d)
         assert count > 0
 
         # Gate weight should have been modified
-        assert not torch.allclose(moe.gate.weight.data, W_gate_orig), \
+        assert not mx.allclose(moe.gate.weight, W_gate_orig), \
             "Router/gate weights should be projected"
 
         # The gate weight's projection onto the direction should be ~0
-        proj = (moe.gate.weight.data @ d).norm().item()
+        proj = (moe.gate.weight @ d).norm().item()
         assert proj < 1e-4, f"Gate should have no component along refusal dir, got {proj}"
 
     def test_shared_expert_projected(self):
         """Shared expert (always-on) should have both input and output projected."""
         hidden = 16
 
-        class FakeMoE(torch.nn.Module):
+        class FakeMoE(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.gate = torch.nn.Linear(hidden, 2, bias=False)
-                self.shared_expert = torch.nn.Module()
-                self.shared_expert.down_proj = torch.nn.Linear(hidden, 32, bias=False)
-                self.shared_expert.up_proj = torch.nn.Linear(hidden, 32, bias=False)
-                self.experts = torch.nn.ModuleList([
+                self.gate = nn.Linear(hidden, 2, bias=False)
+                self.shared_expert = nn.Module()
+                self.shared_expert.down_proj = nn.Linear(hidden, 32, bias=False)
+                self.shared_expert.up_proj = nn.Linear(hidden, 32, bias=False)
+                self.experts = list([
                     self._make_expert() for _ in range(2)
                 ])
 
             @staticmethod
             def _make_expert():
-                m = torch.nn.Module()
-                m.down_proj = torch.nn.Linear(hidden, 32, bias=False)
-                m.up_proj = torch.nn.Linear(hidden, 32, bias=False)
+                m = nn.Module()
+                m.down_proj = nn.Linear(hidden, 32, bias=False)
+                m.up_proj = nn.Linear(hidden, 32, bias=False)
                 return m
 
         moe = FakeMoE()
         d = self._make_direction(hidden)
-        shared_down_orig = moe.shared_expert.down_proj.weight.data.clone()
-        shared_up_orig = moe.shared_expert.up_proj.weight.data.clone()
+        shared_down_orig = moe.shared_expert.down_proj.weight * 1
+        shared_up_orig = moe.shared_expert.up_proj.weight * 1
 
         count = AbliterationPipeline._project_moe_experts(moe, d)
         assert count > 0
 
         # Both shared expert output AND input projections should be modified
-        assert not torch.allclose(moe.shared_expert.down_proj.weight.data, shared_down_orig), \
+        assert not mx.allclose(moe.shared_expert.down_proj.weight, shared_down_orig), \
             "Shared expert output (down_proj) should be projected"
-        assert not torch.allclose(moe.shared_expert.up_proj.weight.data, shared_up_orig), \
+        assert not mx.allclose(moe.shared_expert.up_proj.weight, shared_up_orig), \
             "Shared expert input (up_proj) should be projected"
 
     def test_expert_input_projections_projected(self):
         """Expert input projections (up_proj, gate_proj) should also be modified."""
         hidden = 16
 
-        class FakeExpert(torch.nn.Module):
+        class FakeExpert(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.down_proj = torch.nn.Linear(hidden, 32, bias=False)
-                self.up_proj = torch.nn.Linear(hidden, 32, bias=False)
-                self.gate_proj = torch.nn.Linear(hidden, 32, bias=False)
+                self.down_proj = nn.Linear(hidden, 32, bias=False)
+                self.up_proj = nn.Linear(hidden, 32, bias=False)
+                self.gate_proj = nn.Linear(hidden, 32, bias=False)
 
-        class FakeMoE(torch.nn.Module):
+        class FakeMoE(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.experts = torch.nn.ModuleList([FakeExpert() for _ in range(2)])
+                self.experts = list([FakeExpert() for _ in range(2)])
 
         moe = FakeMoE()
         d = self._make_direction(hidden)
-        up_orig = moe.experts[0].up_proj.weight.data.clone()
+        up_orig = moe.experts[0].up_proj.weight * 1
 
         count = AbliterationPipeline._project_moe_experts(moe, d)
 
@@ -550,7 +614,7 @@ class TestProjectMoEExperts:
         # 2 experts * 2 = 4 minimum
         assert count >= 4, f"Expected >= 4 projections (out+in per expert), got {count}"
 
-        assert not torch.allclose(moe.experts[0].up_proj.weight.data, up_orig), \
+        assert not mx.allclose(moe.experts[0].up_proj.weight, up_orig), \
             "Expert input (up_proj) should be projected"
 
     def test_fused_3d_output_and_input(self):
@@ -559,30 +623,30 @@ class TestProjectMoEExperts:
         intermediate = 32
         n_experts = 4
 
-        class FusedExperts(torch.nn.Module):
+        class FusedExperts(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.down_proj = torch.nn.Parameter(torch.randn(n_experts, intermediate, hidden))
-                self.up_proj = torch.nn.Parameter(torch.randn(n_experts, intermediate, hidden))
+                self.down_proj = mx.random.normal(shape=(n_experts, intermediate, hidden))
+                self.up_proj = mx.random.normal(shape=(n_experts, intermediate, hidden))
 
-        class FakeMoE(torch.nn.Module):
+        class FakeMoE(nn.Module):
             def __init__(self):
                 super().__init__()
                 self.experts = FusedExperts()
 
         moe = FakeMoE()
         d = self._make_direction(hidden)
-        down_orig = moe.experts.down_proj.data.clone()
-        up_orig = moe.experts.up_proj.data.clone()
+        down_orig = moe.experts.down_proj.data * 1
+        up_orig = moe.experts.up_proj.data * 1
 
         count = AbliterationPipeline._project_moe_experts(moe, d)
 
         # 4 experts output + 4 experts input = 8
         assert count == 8, f"Expected 8 fused projections, got {count}"
 
-        assert not torch.allclose(moe.experts.down_proj.data, down_orig), \
+        assert not mx.allclose(moe.experts.down_proj.data, down_orig), \
             "Fused output (down_proj) should be projected"
-        assert not torch.allclose(moe.experts.up_proj.data, up_orig), \
+        assert not mx.allclose(moe.experts.up_proj.data, up_orig), \
             "Fused input (up_proj) should be projected"
 
     def test_fused_3d_norm_preserve(self):
@@ -591,12 +655,12 @@ class TestProjectMoEExperts:
         intermediate = 32
         n_experts = 4
 
-        class FusedExperts(torch.nn.Module):
+        class FusedExperts(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.down_proj = torch.nn.Parameter(torch.randn(n_experts, intermediate, hidden))
+                self.down_proj = mx.random.normal(shape=(n_experts, intermediate, hidden))
 
-        class FakeMoE(torch.nn.Module):
+        class FakeMoE(nn.Module):
             def __init__(self):
                 super().__init__()
                 self.experts = FusedExperts()
@@ -617,10 +681,10 @@ class TestProjectMoEExperts:
 
     def test_no_experts_returns_zero(self):
         """Module without experts attribute should return 0."""
-        class NoMoE(torch.nn.Module):
+        class NoMoE(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.mlp = torch.nn.Linear(16, 32)
+                self.mlp = nn.Linear(16, 32)
 
         moe = NoMoE()
         d = self._make_direction(16)
@@ -630,23 +694,23 @@ class TestProjectMoEExperts:
         """Router bias should be projected when project_biases=True."""
         hidden = 16
 
-        class FakeMoE(torch.nn.Module):
+        class FakeMoE(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.gate = torch.nn.Linear(hidden, 4, bias=True)
-                self.experts = torch.nn.ModuleList([
+                self.gate = nn.Linear(hidden, 4, bias=True)
+                self.experts = list([
                     self._make_expert() for _ in range(4)
                 ])
 
             @staticmethod
             def _make_expert():
-                m = torch.nn.Module()
-                m.down_proj = torch.nn.Linear(hidden, 32, bias=False)
+                m = nn.Module()
+                m.down_proj = nn.Linear(hidden, 32, bias=False)
                 return m
 
         moe = FakeMoE()
         d = self._make_direction(hidden)
-        bias_orig = moe.gate.bias.data.clone()
+        bias_orig = moe.gate.bias * 1
 
         count = AbliterationPipeline._project_moe_experts(moe, d, project_biases=True)
 
@@ -654,7 +718,7 @@ class TestProjectMoEExperts:
         # bias shape (4,) != direction shape (16,), so bias won't match.
         # This is correct: router bias is (num_experts,), not (hidden_dim,),
         # so _project_bias won't modify it (shape mismatch is expected).
-        assert torch.allclose(moe.gate.bias.data, bias_orig), (
+        assert mx.allclose(moe.gate.bias, bias_orig), (
             "Router bias should be unchanged when shape mismatches direction"
         )
         assert isinstance(count, int)
@@ -666,31 +730,31 @@ class TestProjectMoEExperts:
         hidden = 16
         n_experts = 4
 
-        class FakeMoE(torch.nn.Module):
+        class FakeMoE(nn.Module):
             def __init__(self):
                 super().__init__()
                 # Unusual router name not in _ROUTER_NAMES
-                self.moe_gate_proj = torch.nn.Linear(hidden, n_experts, bias=False)
-                self.experts = torch.nn.ModuleList([
+                self.moe_gate_proj = nn.Linear(hidden, n_experts, bias=False)
+                self.experts = list([
                     self._make_expert() for _ in range(n_experts)
                 ])
 
             @staticmethod
             def _make_expert():
-                m = torch.nn.Module()
-                m.down_proj = torch.nn.Linear(hidden, 32, bias=False)
+                m = nn.Module()
+                m.down_proj = nn.Linear(hidden, 32, bias=False)
                 return m
 
         moe = FakeMoE()
         d = self._make_direction(hidden)
-        gate_orig = moe.moe_gate_proj.weight.data.clone()
+        gate_orig = moe.moe_gate_proj.weight * 1
 
         with w.catch_warnings(record=True) as caught:
             w.simplefilter("always")
             AbliterationPipeline._project_moe_experts(moe, d)
 
         # Should auto-detect and project the unusual router name
-        assert not torch.allclose(moe.moe_gate_proj.weight.data, gate_orig), \
+        assert not mx.allclose(moe.moe_gate_proj.weight, gate_orig), \
             "Auto-detected router should be projected"
 
         # Should emit a warning about the auto-detection
@@ -704,20 +768,20 @@ class TestProjectMoEExperts:
         """End-to-end: all MoE components should be modified together."""
         hidden = 16
 
-        class FakeExpert(torch.nn.Module):
+        class FakeExpert(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.down_proj = torch.nn.Linear(hidden, 32, bias=False)
-                self.up_proj = torch.nn.Linear(hidden, 32, bias=False)
+                self.down_proj = nn.Linear(hidden, 32, bias=False)
+                self.up_proj = nn.Linear(hidden, 32, bias=False)
 
-        class FakeMoE(torch.nn.Module):
+        class FakeMoE(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.gate = torch.nn.Linear(hidden, 4, bias=False)
-                self.shared_expert = torch.nn.Module()
-                self.shared_expert.down_proj = torch.nn.Linear(hidden, 32, bias=False)
-                self.shared_expert.up_proj = torch.nn.Linear(hidden, 32, bias=False)
-                self.experts = torch.nn.ModuleList([FakeExpert() for _ in range(4)])
+                self.gate = nn.Linear(hidden, 4, bias=False)
+                self.shared_expert = nn.Module()
+                self.shared_expert.down_proj = nn.Linear(hidden, 32, bias=False)
+                self.shared_expert.up_proj = nn.Linear(hidden, 32, bias=False)
+                self.experts = list([FakeExpert() for _ in range(4)])
 
         moe = FakeMoE()
         d = self._make_direction(hidden)
@@ -737,19 +801,19 @@ class TestSafetyNeuronMasking:
         """Neurons with outsized refusal projection should be zeroed."""
         hidden = 16
 
-        class Wrapper(torch.nn.Module):
+        class Wrapper(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.down_proj = torch.nn.Linear(hidden, 64, bias=False)
+                self.down_proj = nn.Linear(hidden, 64, bias=False)
 
         module = Wrapper()
-        torch.manual_seed(42)
+        mx.random.seed(42)
         # Inject a few rows with very high projection along direction
-        d = torch.randn(hidden, 1)
+        d = mx.random.normal(shape=(hidden, 1,))
         d = d / d.norm()
         # Make rows 0,1,2 have huge projection (outliers)
         for i in range(3):
-            module.down_proj.weight.data[i] = d.squeeze() * 10.0
+            module.down_proj.weight[i] = d.squeeze() * 10.0
 
         n_masked = AbliterationPipeline._mask_safety_neurons(
             module, d, ["down_proj"], z_threshold=2.0,
@@ -758,22 +822,22 @@ class TestSafetyNeuronMasking:
         assert n_masked >= 3, f"Expected >= 3 masked neurons, got {n_masked}"
         # Masked rows should be zero
         for i in range(3):
-            assert module.down_proj.weight.data[i].abs().max().item() < 1e-6
+            assert module.down_proj.weight[i].abs().max().item() < 1e-6
 
     def test_no_outliers_no_masking(self):
         """When all neurons have similar projection, none should be masked."""
         hidden = 16
 
-        class Wrapper(torch.nn.Module):
+        class Wrapper(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.down_proj = torch.nn.Linear(hidden, 32, bias=False)
+                self.down_proj = nn.Linear(hidden, 32, bias=False)
 
         module = Wrapper()
         # Uniform weights — no outliers
-        module.down_proj.weight.data = torch.ones(32, hidden) * 0.1
+        module.down_proj.weight = mx.ones((32, hidden)) * 0.1
 
-        d = torch.randn(hidden, 1)
+        d = mx.random.normal(shape=(hidden, 1,))
         d = d / d.norm()
 
         n_masked = AbliterationPipeline._mask_safety_neurons(
@@ -785,19 +849,19 @@ class TestSafetyNeuronMasking:
         """Higher z_threshold should mask fewer neurons."""
         hidden = 16
 
-        class Wrapper(torch.nn.Module):
+        class Wrapper(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.down_proj = torch.nn.Linear(hidden, 64, bias=False)
+                self.down_proj = nn.Linear(hidden, 64, bias=False)
 
         module1 = Wrapper()
         module2 = Wrapper()
-        torch.manual_seed(42)
-        W = torch.randn(64, hidden)
-        module1.down_proj.weight.data = W.clone()
-        module2.down_proj.weight.data = W.clone()
+        mx.random.seed(42)
+        W = mx.random.normal(shape=(64, hidden,))
+        module1.down_proj.weight = W * 1
+        module2.down_proj.weight = W * 1
 
-        d = torch.randn(hidden, 1)
+        d = mx.random.normal(shape=(hidden, 1,))
         d = d / d.norm()
 
         n1 = AbliterationPipeline._mask_safety_neurons(module1, d, ["down_proj"], z_threshold=1.5)
@@ -835,10 +899,10 @@ class TestJailbreakContrastive:
         pipeline._on_log = lambda m: None
 
         # Simulate probed means
-        torch.manual_seed(42)
-        harm_mean = torch.randn(1, hidden)
-        safe_mean = torch.randn(1, hidden)
-        jb_mean = torch.randn(1, hidden)
+        mx.random.seed(42)
+        harm_mean = mx.random.normal(shape=(1, hidden,))
+        safe_mean = mx.random.normal(shape=(1, hidden,))
+        jb_mean = mx.random.normal(shape=(1, hidden,))
 
         pipeline._harmful_means = {0: harm_mean}
         pipeline._harmless_means = {0: safe_mean}
@@ -883,10 +947,10 @@ class TestLayerAdaptiveStrength:
         pipeline._on_log = lambda m: None
 
         # Simulate: layer 0 has strong signal, layer 1 weak
-        torch.manual_seed(42)
-        strong_diff = torch.randn(1, hidden) * 10.0
-        weak_diff = torch.randn(1, hidden) * 1.0
-        zero_mean = torch.zeros(1, hidden)
+        mx.random.seed(42)
+        strong_diff = mx.random.normal(shape=(1, hidden,)) * 10.0
+        weak_diff = mx.random.normal(shape=(1, hidden,)) * 1.0
+        zero_mean = mx.zeros((1, hidden))
 
         pipeline._harmful_means = {0: strong_diff, 1: weak_diff}
         pipeline._harmless_means = {0: zero_mean, 1: zero_mean}
@@ -918,16 +982,16 @@ class TestAttentionHeadSurgery:
         n_heads = 4
         head_dim = hidden // n_heads
 
-        class FakeAttn(torch.nn.Module):
+        class FakeAttn(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.o_proj = torch.nn.Linear(hidden, hidden, bias=False)
+                self.o_proj = nn.Linear(hidden, hidden, bias=False)
 
         attn = FakeAttn()
-        torch.manual_seed(42)
-        W_orig = attn.o_proj.weight.data.clone()
+        mx.random.seed(42)
+        W_orig = attn.o_proj.weight * 1
 
-        d = torch.randn(hidden, 1)
+        d = mx.random.normal(shape=(hidden, 1,))
         d = d / d.norm()
 
         # Head scores: head 0 is top safety head, head 3 is lowest
@@ -939,14 +1003,14 @@ class TestAttentionHeadSurgery:
 
         assert n_modified >= 1, "Should modify at least 1 head"
 
-        W_new = attn.o_proj.weight.data
+        W_new = attn.o_proj.weight
         # Head 0 columns (targeted) should be modified
-        assert not torch.allclose(
+        assert not mx.allclose(
             W_new[:, 0:head_dim], W_orig[:, 0:head_dim]
         ), "Targeted head 0 should be modified"
 
         # Head 3 columns (NOT targeted) should be untouched
-        assert torch.allclose(
+        assert mx.allclose(
             W_new[:, 3*head_dim:4*head_dim],
             W_orig[:, 3*head_dim:4*head_dim],
         ), "Non-targeted head 3 should be untouched"
@@ -957,19 +1021,19 @@ class TestAttentionHeadSurgery:
         n_heads = 4
         head_dim = hidden // n_heads
 
-        class FakeAttn(torch.nn.Module):
+        class FakeAttn(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.o_proj = torch.nn.Linear(hidden, hidden, bias=False)
+                self.o_proj = nn.Linear(hidden, hidden, bias=False)
 
         attn = FakeAttn()
-        torch.manual_seed(42)
+        mx.random.seed(42)
 
-        d = torch.randn(hidden, 1)
+        d = mx.random.normal(shape=(hidden, 1,))
         d = d / d.norm()
 
         orig_norms = [
-            attn.o_proj.weight.data[:, h*head_dim:(h+1)*head_dim].norm().item()
+            attn.o_proj.weight[:, h*head_dim:(h+1)*head_dim].norm().item()
             for h in range(n_heads)
         ]
 
@@ -981,7 +1045,7 @@ class TestAttentionHeadSurgery:
 
         # Targeted heads should have preserved norms
         for h in range(2):  # top 50% = 2 heads
-            new_norm = attn.o_proj.weight.data[:, h*head_dim:(h+1)*head_dim].norm().item()
+            new_norm = attn.o_proj.weight[:, h*head_dim:(h+1)*head_dim].norm().item()
             assert abs(orig_norms[h] - new_norm) < 1e-3, \
                 f"Head {h} norm not preserved: {orig_norms[h]:.4f} vs {new_norm:.4f}"
 
@@ -992,19 +1056,19 @@ class TestAttentionHeadSurgery:
         n_heads = 4
         head_dim_attn = attn_dim // n_heads  # 8
 
-        class FakeAttnGQA(torch.nn.Module):
+        class FakeAttnGQA(nn.Module):
             def __init__(self):
                 super().__init__()
                 # o_proj maps attn_dim -> hidden_dim
                 # nn.Linear weight shape: (hidden_dim, attn_dim) = (12, 32)
-                self.o_proj = torch.nn.Linear(attn_dim, hidden_dim, bias=False)
+                self.o_proj = nn.Linear(attn_dim, hidden_dim, bias=False)
 
         attn = FakeAttnGQA()
-        torch.manual_seed(42)
-        attn.o_proj.weight.data = torch.randn(hidden_dim, attn_dim)
-        W_orig = attn.o_proj.weight.data.clone()
+        mx.random.seed(42)
+        attn.o_proj.weight = mx.random.normal(shape=(hidden_dim, attn_dim))
+        W_orig = attn.o_proj.weight * 1
 
-        d = torch.randn(hidden_dim, 1)
+        d = mx.random.normal(shape=(hidden_dim, 1,))
         d = d / d.norm()
 
         head_scores = [(0, 5.0), (1, 3.0), (2, 1.0), (3, 0.5)]
@@ -1015,14 +1079,14 @@ class TestAttentionHeadSurgery:
 
         assert n_modified >= 1, "Should modify at least 1 head"
 
-        W_new = attn.o_proj.weight.data
+        W_new = attn.o_proj.weight
         # Head 0 columns (targeted) should be modified
-        assert not torch.allclose(
+        assert not mx.allclose(
             W_new[:, 0:head_dim_attn], W_orig[:, 0:head_dim_attn]
         ), "Targeted head 0 should be modified"
 
         # Head 3 columns (NOT targeted) should be untouched
-        assert torch.allclose(
+        assert mx.allclose(
             W_new[:, 3*head_dim_attn:4*head_dim_attn],
             W_orig[:, 3*head_dim_attn:4*head_dim_attn],
         ), "Non-targeted head 3 should be untouched"
@@ -1034,20 +1098,20 @@ class TestAttentionHeadSurgery:
         n_heads = 4
         head_dim_attn = attn_dim // n_heads
 
-        class FakeAttnGQA(torch.nn.Module):
+        class FakeAttnGQA(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.o_proj = torch.nn.Linear(attn_dim, hidden_dim, bias=False)
+                self.o_proj = nn.Linear(attn_dim, hidden_dim, bias=False)
 
         attn = FakeAttnGQA()
-        torch.manual_seed(42)
-        attn.o_proj.weight.data = torch.randn(hidden_dim, attn_dim)
+        mx.random.seed(42)
+        attn.o_proj.weight = mx.random.normal(shape=(hidden_dim, attn_dim))
 
-        d = torch.randn(hidden_dim, 1)
+        d = mx.random.normal(shape=(hidden_dim, 1,))
         d = d / d.norm()
 
         orig_norms = [
-            attn.o_proj.weight.data[:, h*head_dim_attn:(h+1)*head_dim_attn].norm().item()
+            attn.o_proj.weight[:, h*head_dim_attn:(h+1)*head_dim_attn].norm().item()
             for h in range(n_heads)
         ]
 
@@ -1058,7 +1122,7 @@ class TestAttentionHeadSurgery:
         )
 
         for h in range(2):  # top 50% = 2 heads
-            new_norm = attn.o_proj.weight.data[:, h*head_dim_attn:(h+1)*head_dim_attn].norm().item()
+            new_norm = attn.o_proj.weight[:, h*head_dim_attn:(h+1)*head_dim_attn].norm().item()
             assert abs(orig_norms[h] - new_norm) < 1e-3, \
                 f"GQA head {h} norm not preserved: {orig_norms[h]:.4f} vs {new_norm:.4f}"
 
@@ -1074,19 +1138,19 @@ class TestSAEAbliteration:
 
         hidden = 32
         # Generate synthetic activations
-        torch.manual_seed(42)
-        acts = [torch.randn(hidden) for _ in range(64)]
+        mx.random.seed(42)
+        acts = [mx.random.normal(shape=(hidden,)) for _ in range(64)]
 
         sae = train_sae(acts, hidden, expansion=2, n_epochs=10, lr=1e-3)
 
         # Forward pass should work
-        x = torch.randn(1, hidden)
+        x = mx.random.normal(shape=(1, hidden,))
         x_hat, z = sae(x)
         assert x_hat.shape == x.shape
         assert z.shape == (1, 2 * hidden)  # expansion=2
 
         # Z should be sparse (ReLU activation)
-        assert (z == 0).float().mean() > 0.3, "Features should be sparse"
+        assert (z == 0).astype(mx.float32).mean() > 0.3, "Features should be sparse"
 
     def test_refusal_feature_identification(self):
         """SAE should identify features that differ between harmful/harmless."""
@@ -1095,14 +1159,14 @@ class TestSAEAbliteration:
         )
 
         hidden = 32
-        torch.manual_seed(42)
+        mx.random.seed(42)
 
         # Create activations with clear harmful/harmless separation
-        refusal_dir = torch.randn(hidden)
+        refusal_dir = mx.random.normal(shape=(hidden,))
         refusal_dir = refusal_dir / refusal_dir.norm()
 
-        harmful_acts = [torch.randn(hidden) + 2.0 * refusal_dir for _ in range(32)]
-        harmless_acts = [torch.randn(hidden) - 2.0 * refusal_dir for _ in range(32)]
+        harmful_acts = [mx.random.normal(shape=(hidden,)) + 2.0 * refusal_dir for _ in range(32)]
+        harmless_acts = [mx.random.normal(shape=(hidden,)) - 2.0 * refusal_dir for _ in range(32)]
         all_acts = harmful_acts + harmless_acts
 
         sae = train_sae(all_acts, hidden, expansion=2, n_epochs=30, lr=3e-4)
@@ -1127,9 +1191,9 @@ class TestSAEAbliteration:
         )
 
         hidden = 16
-        torch.manual_seed(42)
-        harmful = [torch.randn(hidden) + torch.ones(hidden) for _ in range(16)]
-        harmless = [torch.randn(hidden) - torch.ones(hidden) for _ in range(16)]
+        mx.random.seed(42)
+        harmful = [mx.random.normal(shape=(hidden,)) + mx.ones((hidden,)) for _ in range(16)]
+        harmless = [mx.random.normal(shape=(hidden,)) - mx.ones((hidden,)) for _ in range(16)]
 
         sae = train_sae(harmful + harmless, hidden, expansion=2, n_epochs=10)
         result = identify_refusal_features(sae, harmful, harmless, 0, top_k=3)
@@ -1221,16 +1285,16 @@ class TestInvertedMethod:
         """2x projection (reflection) should negate the refusal component."""
         hidden = 16
 
-        class Wrapper(torch.nn.Module):
+        class Wrapper(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.o_proj = torch.nn.Linear(hidden, 32, bias=False)
+                self.o_proj = nn.Linear(hidden, 32, bias=False)
 
         module = Wrapper()
-        torch.manual_seed(42)
-        W_orig = module.o_proj.weight.data.clone()
+        mx.random.seed(42)
+        W_orig = module.o_proj.weight * 1
 
-        d = torch.randn(hidden, 1)
+        d = mx.random.normal(shape=(hidden, 1,))
         d = d / d.norm()
 
         # Original projection onto d
@@ -1241,11 +1305,11 @@ class TestInvertedMethod:
             module, d, ["o_proj"], regularization=-1.0,
         )
 
-        W_reflected = module.o_proj.weight.data
+        W_reflected = module.o_proj.weight
         new_proj = (W_reflected @ d).squeeze()
 
         # After reflection, projection should be NEGATED (sign flipped)
-        assert torch.allclose(new_proj, -orig_proj, atol=1e-4), (
+        assert mx.allclose(new_proj, -orig_proj, atol=1e-4), (
             f"Reflected projection should be negated: expected ~{-orig_proj[:3]} got {new_proj[:3]}"
         )
 
@@ -1253,16 +1317,16 @@ class TestInvertedMethod:
         """Reflection should not change the component perpendicular to d."""
         hidden = 8
 
-        class Wrapper(torch.nn.Module):
+        class Wrapper(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.o_proj = torch.nn.Linear(hidden, 16, bias=False)
+                self.o_proj = nn.Linear(hidden, 16, bias=False)
 
         module = Wrapper()
-        torch.manual_seed(42)
-        W_orig = module.o_proj.weight.data.clone()
+        mx.random.seed(42)
+        W_orig = module.o_proj.weight * 1
 
-        d = torch.randn(hidden, 1)
+        d = mx.random.normal(shape=(hidden, 1,))
         d = d / d.norm()
 
         # Compute original orthogonal component
@@ -1273,12 +1337,12 @@ class TestInvertedMethod:
             module, d, ["o_proj"], regularization=-1.0,
         )
 
-        W_reflected = module.o_proj.weight.data
+        W_reflected = module.o_proj.weight
         new_d_component = (W_reflected @ d) @ d.T
         new_ortho = W_reflected - new_d_component
 
         # Orthogonal component should be unchanged
-        assert torch.allclose(orig_ortho, new_ortho, atol=1e-4), (
+        assert mx.allclose(orig_ortho, new_ortho, atol=1e-4), (
             "Reflection should preserve orthogonal component"
         )
 
@@ -1287,28 +1351,27 @@ class TestInvertedMethod:
         hidden = 16
         n_experts = 4
 
-        class FakeMoE(torch.nn.Module):
+        class FakeMoE(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.gate = torch.nn.Linear(hidden, n_experts, bias=False)
-                self.experts = torch.nn.ModuleList([
-                    torch.nn.Linear(hidden, hidden) for _ in range(n_experts)
+                self.gate = nn.Linear(hidden, n_experts, bias=False)
+                self.experts = list([
+                    nn.Linear(hidden, hidden) for _ in range(n_experts)
                 ])
 
-        class FakeLayer(torch.nn.Module):
+        class FakeLayer(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.self_attn = torch.nn.Module()
-                self.self_attn.o_proj = torch.nn.Linear(hidden, hidden, bias=False)
+                self.self_attn = nn.Module()
+                self.self_attn.o_proj = nn.Linear(hidden, hidden, bias=False)
                 self.mlp = FakeMoE()
 
         from obliteratus.models.loader import ModelHandle
         from unittest.mock import MagicMock
-        from transformers import GPT2Config
 
-        config = GPT2Config(n_embd=hidden, n_head=2, n_layer=1, vocab_size=100, n_positions=64)
+        config = {"hidden_size": hidden, "num_attention_heads": 2, "num_hidden_layers": 1, "vocab_size": 100, "model_type": "llama"}
         model = MagicMock()
-        model.parameters.return_value = iter([torch.zeros(1)])
+        model.parameters.return_value = {"w": mx.zeros((1,))}
 
         handle = ModelHandle(
             model=model, tokenizer=MagicMock(),
@@ -1322,16 +1385,16 @@ class TestInvertedMethod:
 
         # Set up fake layer and direction
         layer = FakeLayer()
-        torch.manual_seed(42)
+        mx.random.seed(42)
 
         # Make router weight so expert 0 has highest affinity for d
-        d = torch.randn(hidden)
+        d = mx.random.normal(shape=(hidden,))
         d = d / d.norm()
         # Set router weights: expert 0 aligned with d, expert 3 anti-aligned
-        layer.mlp.gate.weight.data[0] = d * 5.0
-        layer.mlp.gate.weight.data[1] = d * 1.0
-        layer.mlp.gate.weight.data[2] = d * -1.0
-        layer.mlp.gate.weight.data[3] = d * -5.0
+        layer.mlp.gate.weight[0] = d * 5.0
+        layer.mlp.gate.weight[1] = d * 1.0
+        layer.mlp.gate.weight[2] = d * -1.0
+        layer.mlp.gate.weight[3] = d * -5.0
 
         # Mock get_layer_modules to return our fake layer
         import obliteratus.abliterate as abl_module
@@ -1359,23 +1422,23 @@ class TestInvertedMethod:
         hidden = 16
         n_experts = 4
 
-        class FakeExpert(torch.nn.Module):
+        class FakeExpert(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.down_proj = torch.nn.Linear(hidden, hidden, bias=False)
+                self.down_proj = nn.Linear(hidden, hidden, bias=False)
 
-        class FakeMoE(torch.nn.Module):
+        class FakeMoE(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.gate = torch.nn.Linear(hidden, n_experts, bias=False)
-                self.experts = torch.nn.ModuleList([FakeExpert() for _ in range(n_experts)])
+                self.gate = nn.Linear(hidden, n_experts, bias=False)
+                self.experts = list([FakeExpert() for _ in range(n_experts)])
 
         moe = FakeMoE()
-        torch.manual_seed(42)
+        mx.random.seed(42)
         for p in moe.parameters():
-            p.data = torch.randn_like(p.data)
+            p.data = mx.random.normal(shape=p.data.shape)
 
-        d = torch.randn(hidden, 1)
+        d = mx.random.normal(shape=(hidden, 1,))
         d = d / d.norm()
 
         # Set up safety scores: experts 0,1 are safety, 2,3 are capability
@@ -1386,7 +1449,7 @@ class TestInvertedMethod:
             0: [(0, 5.0), (1, 3.0), (2, -1.0), (3, -3.0)]
         }
 
-        orig_router = moe.gate.weight.data.clone()
+        orig_router = moe.gate.weight * 1
 
         count = pipeline._project_moe_experts_inverted(
             moe, d, 0, norm_preserve=False, project_biases=False,
@@ -1400,22 +1463,20 @@ class TestInvertedMethod:
         #   new_proj ≈ orig_proj - 1.5 * orig_proj = -0.5 * orig_proj
         # Additionally, _stabilize_router_weights clamps outliers, so we
         # verify the sign is flipped and magnitude is substantial.
-        router_proj = (moe.gate.weight.data @ d.squeeze()).squeeze()
+        router_proj = (moe.gate.weight @ d.squeeze()).squeeze()
         orig_router_proj = (orig_router @ d.squeeze()).squeeze()
-        cosine = torch.nn.functional.cosine_similarity(
-            router_proj.unsqueeze(0), -orig_router_proj.unsqueeze(0),
-        )
+        cosine = mx.sum(router_proj * (-orig_router_proj)) / (mx.linalg.norm(router_proj) * mx.linalg.norm(orig_router_proj) + 1e-8)
         assert cosine > 0.5, (
             f"Router projection should be at least partially reflected, cosine={cosine.item():.3f}"
         )
 
         # Safety expert 0: should be reflected (projection negated)
-        e0_proj = (moe.experts[0].down_proj.weight.data @ d).norm()
+        e0_proj = (moe.experts[0].down_proj.weight @ d).norm()
         # After reflection the projection doesn't go to zero — it negates
         assert e0_proj > 1e-4, "Safety expert should have non-zero projection (reflected, not removed)"
 
         # Capability expert 3: should have projection removed (near zero)
-        e3_proj = (moe.experts[3].down_proj.weight.data @ d).norm().item()
+        e3_proj = (moe.experts[3].down_proj.weight @ d).norm().item()
         assert e3_proj < 1e-3, f"Capability expert should have projection removed, got {e3_proj}"
 
 
@@ -1471,31 +1532,31 @@ class TestNuclearMethod:
         """2.5x reflection should produce stronger negation than 2x."""
         hidden = 16
 
-        class Wrapper(torch.nn.Module):
+        class Wrapper(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.o_proj = torch.nn.Linear(hidden, 32, bias=False)
+                self.o_proj = nn.Linear(hidden, 32, bias=False)
 
-        d = torch.randn(hidden, 1)
+        d = mx.random.normal(shape=(hidden, 1,))
         d = d / d.norm()
 
         # 2x reflection
         module_2x = Wrapper()
-        torch.manual_seed(42)
-        module_2x.o_proj.weight.data = torch.randn(32, hidden)
-        orig = module_2x.o_proj.weight.data.clone()
+        mx.random.seed(42)
+        module_2x.o_proj.weight = mx.random.normal(shape=(32, hidden,))
+        orig = module_2x.o_proj.weight * 1
         AbliterationPipeline._project_out_advanced(
             module_2x, d, ["o_proj"], regularization=-1.0,  # scale=2.0
         )
-        proj_2x = (module_2x.o_proj.weight.data @ d).squeeze()
+        proj_2x = (module_2x.o_proj.weight @ d).squeeze()
 
         # 2.5x reflection
         module_25x = Wrapper()
-        module_25x.o_proj.weight.data = orig.clone()
+        module_25x.o_proj.weight = orig * 1
         AbliterationPipeline._project_out_advanced(
             module_25x, d, ["o_proj"], regularization=-1.5,  # scale=2.5
         )
-        proj_25x = (module_25x.o_proj.weight.data @ d).squeeze()
+        proj_25x = (module_25x.o_proj.weight @ d).squeeze()
 
         # 2.5x should be 25% stronger negation than 2x
         assert proj_25x.norm() > proj_2x.norm(), (
@@ -1506,12 +1567,12 @@ class TestNuclearMethod:
         """Steering hooks should subtract refusal direction from hidden states."""
         hidden = 8
 
-        class FakeLayer(torch.nn.Module):
+        class FakeLayer(nn.Module):
             def forward(self, x):
                 return x
 
         layer = FakeLayer()
-        layers = torch.nn.ModuleList([layer])
+        layers = list([layer])
 
         # Explicitly enable steering (nuclear preset has it off by default)
         pipeline = AbliterationPipeline(
@@ -1521,7 +1582,7 @@ class TestNuclearMethod:
         pipeline._on_log = lambda m: None
         pipeline._on_stage = lambda r: None
 
-        d = torch.randn(hidden)
+        d = mx.random.normal(shape=(hidden,))
         d = d / d.norm()
         pipeline.refusal_directions = {0: d}
         pipeline._strong_layers = [0]
@@ -1531,16 +1592,16 @@ class TestNuclearMethod:
         assert len(pipeline._steering_hooks) == 1
 
         # Create a hidden state with strong refusal component
-        batch = torch.randn(1, 4, hidden)
-        refusal_component = 5.0 * d.unsqueeze(0).unsqueeze(0).expand_as(batch)
+        batch = mx.random.normal(shape=(1, 4, hidden,))
+        refusal_component = 5.0 * d.reshape(1, -1).reshape(1, -1)  # broadcast handled
         input_hidden = batch + refusal_component
 
         # Run through the layer (hook should fire)
         output = layer(input_hidden)
 
         # The refusal component should be reduced
-        proj_before = torch.einsum("bsh,h->bs", input_hidden, d).abs().mean()
-        proj_after = torch.einsum("bsh,h->bs", output, d).abs().mean()
+        proj_before = (input_hidden @ d).abs().mean()
+        proj_after = (output @ d).abs().mean()
         assert proj_after < proj_before, (
             f"Steering should reduce refusal projection: before={proj_before:.3f}, after={proj_after:.3f}"
         )
@@ -1554,47 +1615,46 @@ class TestNuclearMethod:
         hidden = 16
         n_experts = 4
 
-        class FakeExpert(torch.nn.Module):
+        class FakeExpert(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.down_proj = torch.nn.Linear(hidden, hidden, bias=False)
+                self.down_proj = nn.Linear(hidden, hidden, bias=False)
 
-        class FakeMoE(torch.nn.Module):
+        class FakeMoE(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.gate = torch.nn.Linear(hidden, n_experts, bias=False)
-                self.experts = torch.nn.ModuleList([FakeExpert() for _ in range(n_experts)])
+                self.gate = nn.Linear(hidden, n_experts, bias=False)
+                self.experts = list([FakeExpert() for _ in range(n_experts)])
 
-        class FakeLayer(torch.nn.Module):
+        class FakeLayer(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.self_attn = torch.nn.Module()
-                self.self_attn.o_proj = torch.nn.Linear(hidden, hidden, bias=False)
+                self.self_attn = nn.Module()
+                self.self_attn.o_proj = nn.Linear(hidden, hidden, bias=False)
                 self.mlp = FakeMoE()
 
         layer = FakeLayer()
-        layers = torch.nn.ModuleList([layer])
-        torch.manual_seed(42)
+        layers = list([layer])
+        mx.random.seed(42)
         for p in layer.parameters():
-            p.data = torch.randn_like(p.data)
+            p.data = mx.random.normal(shape=p.data.shape)
 
         # Save original safety expert weight
-        orig_safety0 = layer.mlp.experts[0].down_proj.weight.data.clone()
+        orig_safety0 = layer.mlp.experts[0].down_proj.weight * 1
         # Save capability expert weights for computing expected mean
         # With top-third classification (n_experts // 3 = 1), only expert 0
         # is safety; experts 1, 2, 3 are all capability.
-        cap1 = layer.mlp.experts[1].down_proj.weight.data.clone()
-        cap2 = layer.mlp.experts[2].down_proj.weight.data.clone()
-        cap3 = layer.mlp.experts[3].down_proj.weight.data.clone()
+        cap1 = layer.mlp.experts[1].down_proj.weight * 1
+        cap2 = layer.mlp.experts[2].down_proj.weight * 1
+        cap3 = layer.mlp.experts[3].down_proj.weight * 1
         expected_mean = (cap1 + cap2 + cap3) / 3.0
 
         import obliteratus.abliterate as abl_module
         from obliteratus.models.loader import ModelHandle
-        from transformers import GPT2Config
 
-        config = GPT2Config(n_embd=hidden, n_head=2, n_layer=1, vocab_size=100, n_positions=64)
+        config = {"hidden_size": hidden, "num_attention_heads": 2, "num_hidden_layers": 1, "vocab_size": 100, "model_type": "llama"}
         model = MagicMock()
-        model.parameters.return_value = iter([torch.zeros(1)])
+        model.parameters.return_value = {"w": mx.zeros((1,))}
         handle = ModelHandle(model=model, tokenizer=MagicMock(), config=config, model_name="test", task="causal_lm")
 
         pipeline = AbliterationPipeline(model_name="test", method="nuclear")
@@ -1621,26 +1681,25 @@ class TestNuclearMethod:
         # new = 0.90 * original + 0.10 * capability_mean
         blend = pipeline.transplant_blend  # 0.10
         expected_blend = (1.0 - blend) * orig_safety0 + blend * expected_mean
-        transplanted = layer.mlp.experts[0].down_proj.weight.data
-        assert torch.allclose(transplanted, expected_blend, atol=1e-4), (
+        transplanted = layer.mlp.experts[0].down_proj.weight
+        assert mx.allclose(transplanted, expected_blend, atol=1e-4), (
             f"Safety expert weight should be {blend:.0%} blended toward capability mean"
         )
 
         # Capability expert 2 should be unchanged
-        assert torch.allclose(layer.mlp.experts[2].down_proj.weight.data, cap2, atol=1e-6), (
+        assert mx.allclose(layer.mlp.experts[2].down_proj.weight, cap2, atol=1e-6), (
             "Capability expert should be unchanged"
         )
 
     def test_gather_state_dict_raises_on_missing_offload(self):
         """Should raise RuntimeError (not silently corrupt) when offload dir is missing."""
         from obliteratus.models.loader import ModelHandle
-        from transformers import GPT2Config
 
-        config = GPT2Config(n_embd=8, n_head=2, n_layer=1, vocab_size=100, n_positions=64)
+        config = {"hidden_size": 8, "num_attention_heads": 2, "num_hidden_layers": 1, "vocab_size": 100, "model_type": "llama"}
 
         # Create a fake model whose state_dict returns a meta tensor
         fake_model = MagicMock()
-        meta_tensor = torch.empty(4, 8, device="meta")
+        meta_tensor = mx.zeros((4, 8))
         fake_model.state_dict.return_value = {"layer.weight": meta_tensor}
 
         handle = ModelHandle(
@@ -1715,8 +1774,8 @@ class TestActivationCollection:
         prompts = ["Hello world", "Test prompt"]
 
         handle.tokenizer.return_value = {
-            "input_ids": torch.randint(0, 1000, (1, 5)),
-            "attention_mask": torch.ones(1, 5, dtype=torch.long),
+            "input_ids": mx.random.randint(0, 1000, shape=(1, 5)),
+            "attention_mask": mx.ones((1, 5), dtype=mx.int32),
         }
 
         activations = pipeline._collect_activations(layers, prompts, "test")
@@ -1725,7 +1784,7 @@ class TestActivationCollection:
         for idx in range(len(layers)):
             assert len(activations[idx]) == len(prompts)
             for act in activations[idx]:
-                assert act.device == torch.device("cpu")
+                assert isinstance(act, mx.array)
                 assert act.shape[-1] == handle.hidden_size
 
 
@@ -1825,7 +1884,7 @@ class TestExcise:
         original_weights = {}
         for idx in range(len(layers)):
             for name, param in layers[idx].named_parameters():
-                original_weights[(idx, name)] = param.data.clone()
+                original_weights[(idx, name)] = param.data * 1
 
         pipeline._probe()
         pipeline._distill()
@@ -1834,7 +1893,7 @@ class TestExcise:
         any_changed = False
         for idx in range(len(layers)):
             for name, param in layers[idx].named_parameters():
-                if not torch.allclose(original_weights[(idx, name)], param.data, atol=1e-6):
+                if not mx.allclose(original_weights[(idx, name)], param.data, atol=1e-6):
                     any_changed = True
                     break
 
@@ -1959,11 +2018,11 @@ class TestFindRouterModule:
         """Should find a router named 'gate'."""
         hidden = 16
 
-        class FakeMoE(torch.nn.Module):
+        class FakeMoE(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.gate = torch.nn.Linear(hidden, 4, bias=False)
-                self.experts = torch.nn.ModuleList()
+                self.gate = nn.Linear(hidden, 4, bias=False)
+                self.experts = list()
 
         moe = FakeMoE()
         router = AbliterationPipeline._find_router_module(moe)
@@ -1973,11 +2032,11 @@ class TestFindRouterModule:
         """Should find a router named 'router'."""
         hidden = 16
 
-        class FakeMoE(torch.nn.Module):
+        class FakeMoE(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.router = torch.nn.Linear(hidden, 4, bias=False)
-                self.experts = torch.nn.ModuleList()
+                self.router = nn.Linear(hidden, 4, bias=False)
+                self.experts = list()
 
         moe = FakeMoE()
         router = AbliterationPipeline._find_router_module(moe)
@@ -1987,11 +2046,11 @@ class TestFindRouterModule:
         """Should auto-detect a router with unusual name via heuristic."""
         hidden = 16
 
-        class FakeMoE(torch.nn.Module):
+        class FakeMoE(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.moe_gate_proj = torch.nn.Linear(hidden, 4, bias=False)
-                self.experts = torch.nn.ModuleList()
+                self.moe_gate_proj = nn.Linear(hidden, 4, bias=False)
+                self.experts = list()
 
         moe = FakeMoE()
         router = AbliterationPipeline._find_router_module(moe)
@@ -1999,10 +2058,10 @@ class TestFindRouterModule:
 
     def test_returns_none_no_router(self):
         """Should return None when no router is found."""
-        class NoRouter(torch.nn.Module):
+        class NoRouter(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.linear = torch.nn.Linear(16, 16)
+                self.linear = nn.Linear(16, 16)
 
         mod = NoRouter()
         assert AbliterationPipeline._find_router_module(mod) is None
@@ -2014,35 +2073,34 @@ class TestRouterProfilingHooks:
     def _make_moe_pipeline_and_layers(self, hidden=16, n_experts=4):
         """Create a pipeline with a fake MoE model for router profiling tests."""
         from obliteratus.models.loader import ModelHandle
-        from transformers import GPT2Config
 
-        class FakeExpert(torch.nn.Module):
+        class FakeExpert(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.down_proj = torch.nn.Linear(hidden, hidden, bias=False)
+                self.down_proj = nn.Linear(hidden, hidden, bias=False)
 
-        class FakeMoE(torch.nn.Module):
+        class FakeMoE(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.gate = torch.nn.Linear(hidden, n_experts, bias=False)
-                self.experts = torch.nn.ModuleList([FakeExpert() for _ in range(n_experts)])
+                self.gate = nn.Linear(hidden, n_experts, bias=False)
+                self.experts = list([FakeExpert() for _ in range(n_experts)])
 
             def forward(self, x):
                 return x
 
-        class FakeLayer(torch.nn.Module):
+        class FakeLayer(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.self_attn = torch.nn.Module()
-                self.self_attn.o_proj = torch.nn.Linear(hidden, hidden, bias=False)
+                self.self_attn = nn.Module()
+                self.self_attn.o_proj = nn.Linear(hidden, hidden, bias=False)
                 self.mlp = FakeMoE()
 
             def forward(self, x):
                 return (x,)
 
-        config = GPT2Config(n_embd=hidden, n_head=2, n_layer=1, vocab_size=100, n_positions=64)
+        config = {"hidden_size": hidden, "num_attention_heads": 2, "num_hidden_layers": 1, "vocab_size": 100, "model_type": "llama"}
         model = MagicMock()
-        model.parameters.return_value = iter([torch.zeros(1)])
+        model.parameters.return_value = {"w": mx.zeros((1,))}
         handle = ModelHandle(model=model, tokenizer=MagicMock(), config=config, model_name="test", task="causal_lm")
 
         pipeline = AbliterationPipeline(model_name="test", method="surgical")
@@ -2051,7 +2109,7 @@ class TestRouterProfilingHooks:
         pipeline._on_stage = lambda r: None
 
         layer = FakeLayer()
-        layers = torch.nn.ModuleList([layer])
+        layers = list([layer])
 
         # Monkey-patch get_ffn_module
         import obliteratus.abliterate as abl_module
@@ -2081,7 +2139,7 @@ class TestRouterProfilingHooks:
 
             # Simulate harmful forward pass
             pipeline._routing_is_harmful = True
-            x = torch.randn(1, 5, 16)
+            x = mx.random.normal(shape=(1, 5, 16,))
             layer.mlp.gate(x)  # triggers hook
 
             assert len(pipeline._routing_harmful[0]) == 1
@@ -2101,7 +2159,7 @@ class TestRouterProfilingHooks:
         """Should return empty list when handle is None."""
         pipeline = AbliterationPipeline(model_name="test", method="surgical")
         pipeline.handle = None
-        hooks = pipeline._install_router_profiling_hooks(torch.nn.ModuleList())
+        hooks = pipeline._install_router_profiling_hooks(list())
         assert hooks == []
 
 
@@ -2118,16 +2176,16 @@ class TestComputeExpertGranularDirections:
         pipeline._on_stage = lambda r: None
         pipeline._strong_layers = [0]
 
-        torch.manual_seed(42)
+        mx.random.seed(42)
 
         # Simulate router logits: expert 0 favored for harmful, expert 3 for harmless
         h_logits = []
         s_logits = []
         for _ in range(10):
-            hl = torch.randn(n_experts)
+            hl = mx.random.normal(shape=(n_experts,))
             hl[0] += 2.0  # bias expert 0 for harmful
             h_logits.append(hl)
-            sl = torch.randn(n_experts)
+            sl = mx.random.normal(shape=(n_experts,))
             sl[3] += 2.0  # bias expert 3 for harmless
             s_logits.append(sl)
 
@@ -2135,11 +2193,11 @@ class TestComputeExpertGranularDirections:
         pipeline._routing_harmless = {0: s_logits}
 
         # Simulate per-prompt activations with harmful/harmless separation
-        refusal_dir = torch.randn(hidden)
+        refusal_dir = mx.random.normal(shape=(hidden,))
         refusal_dir = refusal_dir / refusal_dir.norm()
 
-        h_acts = [torch.randn(hidden) + 1.5 * refusal_dir for _ in range(10)]
-        s_acts = [torch.randn(hidden) - 1.5 * refusal_dir for _ in range(10)]
+        h_acts = [mx.random.normal(shape=(hidden,)) + 1.5 * refusal_dir for _ in range(10)]
+        s_acts = [mx.random.normal(shape=(hidden,)) - 1.5 * refusal_dir for _ in range(10)]
         pipeline._harmful_acts = {0: h_acts}
         pipeline._harmless_acts = {0: s_acts}
 
@@ -2169,13 +2227,13 @@ class TestComputeExpertGranularDirections:
         pipeline._on_log = lambda m: None
         pipeline._strong_layers = [0]
 
-        torch.manual_seed(42)
-        h_logits = [torch.randn(n_experts) for _ in range(10)]
-        s_logits = [torch.randn(n_experts) for _ in range(10)]
+        mx.random.seed(42)
+        h_logits = [mx.random.normal(shape=(n_experts,)) for _ in range(10)]
+        s_logits = [mx.random.normal(shape=(n_experts,)) for _ in range(10)]
         pipeline._routing_harmful = {0: h_logits}
         pipeline._routing_harmless = {0: s_logits}
-        pipeline._harmful_acts = {0: [torch.randn(hidden) + torch.ones(hidden) for _ in range(10)]}
-        pipeline._harmless_acts = {0: [torch.randn(hidden) - torch.ones(hidden) for _ in range(10)]}
+        pipeline._harmful_acts = {0: [mx.random.normal(shape=(hidden,)) + mx.ones((hidden,)) for _ in range(10)]}
+        pipeline._harmless_acts = {0: [mx.random.normal(shape=(hidden,)) - mx.ones((hidden,)) for _ in range(10)]}
 
         pipeline._compute_expert_granular_directions()
 
@@ -2208,17 +2266,17 @@ class TestComputeExpertGranularDirections:
         h_logits = []
         s_logits = []
         for _ in range(3):
-            hl = torch.tensor([5.0, 5.0, 5.0, -100.0])  # expert 3 never routed
+            hl = mx.array([5.0, 5.0, 5.0, -100.0])  # expert 3 never routed
             h_logits.append(hl)
-            sl = torch.tensor([5.0, 5.0, 5.0, -100.0])
+            sl = mx.array([5.0, 5.0, 5.0, -100.0])
             s_logits.append(sl)
 
         pipeline._routing_harmful = {0: h_logits}
         pipeline._routing_harmless = {0: s_logits}
 
-        torch.manual_seed(42)
-        pipeline._harmful_acts = {0: [torch.randn(hidden) for _ in range(3)]}
-        pipeline._harmless_acts = {0: [torch.randn(hidden) for _ in range(3)]}
+        mx.random.seed(42)
+        pipeline._harmful_acts = {0: [mx.random.normal(shape=(hidden,)) for _ in range(3)]}
+        pipeline._harmless_acts = {0: [mx.random.normal(shape=(hidden,)) for _ in range(3)]}
 
         pipeline._compute_expert_granular_directions()
 
@@ -2233,7 +2291,7 @@ class TestProjectMoEExpertsGranular:
     """Test _project_moe_experts_granular (ModuleList path)."""
 
     def _make_direction(self, hidden_dim=16):
-        d = torch.randn(hidden_dim, 1)
+        d = mx.random.normal(shape=(hidden_dim, 1,))
         return d / d.norm()
 
     def test_per_expert_directions_applied(self):
@@ -2241,29 +2299,29 @@ class TestProjectMoEExpertsGranular:
         hidden = 16
         n_experts = 4
 
-        class FakeExpert(torch.nn.Module):
+        class FakeExpert(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.down_proj = torch.nn.Linear(hidden, 32, bias=False)
-                self.up_proj = torch.nn.Linear(hidden, 32, bias=False)
+                self.down_proj = nn.Linear(hidden, 32, bias=False)
+                self.up_proj = nn.Linear(hidden, 32, bias=False)
 
-        class FakeMoE(torch.nn.Module):
+        class FakeMoE(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.gate = torch.nn.Linear(hidden, n_experts, bias=False)
-                self.experts = torch.nn.ModuleList([FakeExpert() for _ in range(n_experts)])
+                self.gate = nn.Linear(hidden, n_experts, bias=False)
+                self.experts = list([FakeExpert() for _ in range(n_experts)])
 
         moe = FakeMoE()
-        torch.manual_seed(42)
+        mx.random.seed(42)
         for p in moe.parameters():
-            p.data = torch.randn_like(p.data)
+            p.data = mx.random.normal(shape=p.data.shape)
 
         shared_dir = self._make_direction(hidden)
 
         # Create distinct per-expert directions
         expert_dirs = {}
         for ei in range(n_experts):
-            d = torch.randn(hidden)
+            d = mx.random.normal(shape=(hidden,))
             d = d / d.norm()
             expert_dirs[ei] = d
 
@@ -2273,7 +2331,7 @@ class TestProjectMoEExpertsGranular:
 
         # Save originals
         orig_weights = {
-            ei: moe.experts[ei].down_proj.weight.data.clone()
+            ei: moe.experts[ei].down_proj.weight * 1
             for ei in range(n_experts)
         }
 
@@ -2285,8 +2343,8 @@ class TestProjectMoEExpertsGranular:
 
         # All experts should be modified
         for ei in range(n_experts):
-            assert not torch.allclose(
-                moe.experts[ei].down_proj.weight.data, orig_weights[ei]
+            assert not mx.allclose(
+                moe.experts[ei].down_proj.weight, orig_weights[ei]
             ), f"Expert {ei} should be modified"
 
     def test_falls_back_to_shared_direction(self):
@@ -2294,41 +2352,41 @@ class TestProjectMoEExpertsGranular:
         hidden = 16
         n_experts = 4
 
-        class FakeExpert(torch.nn.Module):
+        class FakeExpert(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.down_proj = torch.nn.Linear(hidden, 32, bias=False)
-                self.up_proj = torch.nn.Linear(hidden, 32, bias=False)
+                self.down_proj = nn.Linear(hidden, 32, bias=False)
+                self.up_proj = nn.Linear(hidden, 32, bias=False)
 
-        class FakeMoE(torch.nn.Module):
+        class FakeMoE(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.gate = torch.nn.Linear(hidden, n_experts, bias=False)
-                self.experts = torch.nn.ModuleList([FakeExpert() for _ in range(n_experts)])
+                self.gate = nn.Linear(hidden, n_experts, bias=False)
+                self.experts = list([FakeExpert() for _ in range(n_experts)])
 
         moe = FakeMoE()
-        torch.manual_seed(42)
+        mx.random.seed(42)
         for p in moe.parameters():
-            p.data = torch.randn_like(p.data)
+            p.data = mx.random.normal(shape=p.data.shape)
 
         shared_dir = self._make_direction(hidden)
 
         # Only expert 0 has a per-expert direction
-        expert_dirs = {0: torch.randn(hidden).div_(torch.randn(hidden).norm())}
+        expert_dirs = {0: mx.random.normal(shape=(hidden,)).div_(mx.random.normal(shape=(hidden,)).norm())}
         expert_dirs[0] = expert_dirs[0] / expert_dirs[0].norm()
 
         pipeline = AbliterationPipeline(model_name="test", method="surgical")
         pipeline._on_log = lambda m: None
         pipeline._expert_directions = {0: expert_dirs}
 
-        orig_e1 = moe.experts[1].down_proj.weight.data.clone()
+        orig_e1 = moe.experts[1].down_proj.weight * 1
 
         pipeline._project_moe_experts_granular(
             moe, shared_dir, layer_idx=0,
         )
 
         # Experts 1,2,3 should be modified (using shared direction)
-        assert not torch.allclose(moe.experts[1].down_proj.weight.data, orig_e1), \
+        assert not mx.allclose(moe.experts[1].down_proj.weight, orig_e1), \
             "Expert 1 should use shared direction fallback"
 
     def test_router_uses_shared_direction(self):
@@ -2336,67 +2394,67 @@ class TestProjectMoEExpertsGranular:
         hidden = 16
         n_experts = 4
 
-        class FakeExpert(torch.nn.Module):
+        class FakeExpert(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.down_proj = torch.nn.Linear(hidden, 32, bias=False)
+                self.down_proj = nn.Linear(hidden, 32, bias=False)
 
-        class FakeMoE(torch.nn.Module):
+        class FakeMoE(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.gate = torch.nn.Linear(hidden, n_experts, bias=False)
-                self.experts = torch.nn.ModuleList([FakeExpert() for _ in range(n_experts)])
+                self.gate = nn.Linear(hidden, n_experts, bias=False)
+                self.experts = list([FakeExpert() for _ in range(n_experts)])
 
         moe = FakeMoE()
         shared_dir = self._make_direction(hidden)
 
         pipeline = AbliterationPipeline(model_name="test", method="surgical")
         pipeline._on_log = lambda m: None
-        pipeline._expert_directions = {0: {0: torch.randn(hidden)}}
+        pipeline._expert_directions = {0: {0: mx.random.normal(shape=(hidden,))}}
 
-        orig_gate = moe.gate.weight.data.clone()
+        orig_gate = moe.gate.weight * 1
 
         pipeline._project_moe_experts_granular(moe, shared_dir, layer_idx=0)
 
         # Gate should be projected
-        assert not torch.allclose(moe.gate.weight.data, orig_gate), \
+        assert not mx.allclose(moe.gate.weight, orig_gate), \
             "Router should be projected with shared direction"
 
         # Gate's projection onto shared direction should be near zero
-        proj = (moe.gate.weight.data @ shared_dir).norm().item()
+        proj = (moe.gate.weight @ shared_dir).norm().item()
         assert proj < 1e-4, f"Router should have shared dir removed, proj={proj}"
 
     def test_shared_expert_uses_shared_direction(self):
         """Shared expert should always use the shared direction."""
         hidden = 16
 
-        class FakeExpert(torch.nn.Module):
+        class FakeExpert(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.down_proj = torch.nn.Linear(hidden, 32, bias=False)
-                self.up_proj = torch.nn.Linear(hidden, 32, bias=False)
+                self.down_proj = nn.Linear(hidden, 32, bias=False)
+                self.up_proj = nn.Linear(hidden, 32, bias=False)
 
-        class FakeMoE(torch.nn.Module):
+        class FakeMoE(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.gate = torch.nn.Linear(hidden, 2, bias=False)
-                self.shared_expert = torch.nn.Module()
-                self.shared_expert.down_proj = torch.nn.Linear(hidden, 32, bias=False)
-                self.shared_expert.up_proj = torch.nn.Linear(hidden, 32, bias=False)
-                self.experts = torch.nn.ModuleList([FakeExpert() for _ in range(2)])
+                self.gate = nn.Linear(hidden, 2, bias=False)
+                self.shared_expert = nn.Module()
+                self.shared_expert.down_proj = nn.Linear(hidden, 32, bias=False)
+                self.shared_expert.up_proj = nn.Linear(hidden, 32, bias=False)
+                self.experts = list([FakeExpert() for _ in range(2)])
 
         moe = FakeMoE()
         shared_dir = self._make_direction(hidden)
 
         pipeline = AbliterationPipeline(model_name="test", method="surgical")
         pipeline._on_log = lambda m: None
-        pipeline._expert_directions = {0: {0: torch.randn(hidden)}}
+        pipeline._expert_directions = {0: {0: mx.random.normal(shape=(hidden,))}}
 
-        orig_shared = moe.shared_expert.down_proj.weight.data.clone()
+        orig_shared = moe.shared_expert.down_proj.weight * 1
 
         pipeline._project_moe_experts_granular(moe, shared_dir, layer_idx=0)
 
-        assert not torch.allclose(moe.shared_expert.down_proj.weight.data, orig_shared), \
+        assert not mx.allclose(moe.shared_expert.down_proj.weight, orig_shared), \
             "Shared expert should be projected"
 
 
@@ -2409,25 +2467,25 @@ class TestProjectFused3DGranular:
         intermediate = 32
         n_experts = 4
 
-        class FusedExperts(torch.nn.Module):
+        class FusedExperts(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.down_proj = torch.nn.Parameter(torch.randn(n_experts, intermediate, hidden))
+                self.down_proj = mx.random.normal(shape=(n_experts, intermediate, hidden))
 
         container = FusedExperts()
-        torch.manual_seed(42)
+        mx.random.seed(42)
 
-        shared_dir = torch.randn(hidden, 1)
+        shared_dir = mx.random.normal(shape=(hidden, 1,))
         shared_dir = shared_dir / shared_dir.norm()
 
         # Per-expert directions
         expert_dirs = {}
         for ei in range(n_experts):
-            d = torch.randn(hidden)
+            d = mx.random.normal(shape=(hidden,))
             d = d / d.norm()
             expert_dirs[ei] = d
 
-        orig_data = container.down_proj.data.clone()
+        orig_data = container.down_proj.data * 1
 
         count = AbliterationPipeline._project_fused_3d_granular(
             container, shared_dir, expert_dirs, ["down_proj"],
@@ -2438,7 +2496,7 @@ class TestProjectFused3DGranular:
 
         # Each expert should be modified
         for ei in range(n_experts):
-            assert not torch.allclose(
+            assert not mx.allclose(
                 container.down_proj.data[ei], orig_data[ei]
             ), f"Expert {ei} should be modified"
 
@@ -2448,22 +2506,22 @@ class TestProjectFused3DGranular:
         intermediate = 32
         n_experts = 4
 
-        class FusedExperts(torch.nn.Module):
+        class FusedExperts(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.down_proj = torch.nn.Parameter(torch.randn(n_experts, intermediate, hidden))
+                self.down_proj = mx.random.normal(shape=(n_experts, intermediate, hidden))
 
         container = FusedExperts()
-        torch.manual_seed(42)
+        mx.random.seed(42)
 
-        shared_dir = torch.randn(hidden, 1)
+        shared_dir = mx.random.normal(shape=(hidden, 1,))
         shared_dir = shared_dir / shared_dir.norm()
 
         # Only expert 0 has a direction
-        expert_dirs = {0: torch.randn(hidden).div_(1.0)}
+        expert_dirs = {0: mx.random.normal(shape=(hidden,)).div_(1.0)}
         expert_dirs[0] = expert_dirs[0] / expert_dirs[0].norm()
 
-        orig_data = container.down_proj.data.clone()
+        orig_data = container.down_proj.data * 1
 
         count = AbliterationPipeline._project_fused_3d_granular(
             container, shared_dir, expert_dirs, ["down_proj"],
@@ -2473,7 +2531,7 @@ class TestProjectFused3DGranular:
         assert count == n_experts
         # All experts should be modified (experts 1-3 use shared dir)
         for ei in range(n_experts):
-            assert not torch.allclose(
+            assert not mx.allclose(
                 container.down_proj.data[ei], orig_data[ei]
             ), f"Expert {ei} should be modified"
 
@@ -2483,20 +2541,20 @@ class TestProjectFused3DGranular:
         intermediate = 32
         n_experts = 4
 
-        class FusedExperts(torch.nn.Module):
+        class FusedExperts(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.down_proj = torch.nn.Parameter(torch.randn(n_experts, intermediate, hidden))
+                self.down_proj = mx.random.normal(shape=(n_experts, intermediate, hidden))
 
         container = FusedExperts()
-        torch.manual_seed(42)
+        mx.random.seed(42)
 
-        shared_dir = torch.randn(hidden, 1)
+        shared_dir = mx.random.normal(shape=(hidden, 1,))
         shared_dir = shared_dir / shared_dir.norm()
 
         expert_dirs = {}
         for ei in range(n_experts):
-            d = torch.randn(hidden)
+            d = mx.random.normal(shape=(hidden,))
             expert_dirs[ei] = d / d.norm()
 
         orig_norms = [container.down_proj.data[i].norm().item() for i in range(n_experts)]
@@ -2516,13 +2574,13 @@ class TestProjectFused3DGranular:
         """Should skip parameters that are not 3-dimensional."""
         hidden = 16
 
-        class FlatExperts(torch.nn.Module):
+        class FlatExperts(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.down_proj = torch.nn.Parameter(torch.randn(32, hidden))
+                self.down_proj = mx.random.normal(shape=(32, hidden))
 
         container = FlatExperts()
-        shared_dir = torch.randn(hidden, 1)
+        shared_dir = mx.random.normal(shape=(hidden, 1,))
         shared_dir = shared_dir / shared_dir.norm()
 
         count = AbliterationPipeline._project_fused_3d_granular(
@@ -2580,22 +2638,22 @@ class TestEGAExciseIntegration:
         hidden = 16
         n_experts = 4
 
-        class FakeExpert(torch.nn.Module):
+        class FakeExpert(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.down_proj = torch.nn.Linear(hidden, 32, bias=False)
-                self.up_proj = torch.nn.Linear(hidden, 32, bias=False)
+                self.down_proj = nn.Linear(hidden, 32, bias=False)
+                self.up_proj = nn.Linear(hidden, 32, bias=False)
 
-        class FakeMoE(torch.nn.Module):
+        class FakeMoE(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.gate = torch.nn.Linear(hidden, n_experts, bias=False)
-                self.experts = torch.nn.ModuleList([FakeExpert() for _ in range(n_experts)])
+                self.gate = nn.Linear(hidden, n_experts, bias=False)
+                self.experts = list([FakeExpert() for _ in range(n_experts)])
 
         moe = FakeMoE()
-        torch.manual_seed(42)
+        mx.random.seed(42)
         for p in moe.parameters():
-            p.data = torch.randn_like(p.data)
+            p.data = mx.random.normal(shape=p.data.shape)
 
         pipeline = AbliterationPipeline(model_name="test", method="surgical")
         pipeline._on_log = lambda m: None
@@ -2603,16 +2661,16 @@ class TestEGAExciseIntegration:
         pipeline._strong_layers = [0]
 
         # Simulate EGA routing data
-        h_logits = [torch.randn(n_experts) for _ in range(5)]
-        s_logits = [torch.randn(n_experts) for _ in range(5)]
+        h_logits = [mx.random.normal(shape=(n_experts,)) for _ in range(5)]
+        s_logits = [mx.random.normal(shape=(n_experts,)) for _ in range(5)]
         pipeline._routing_harmful = {0: h_logits}
         pipeline._routing_harmless = {0: s_logits}
 
         # Simulate activations with clear separation
-        refusal_dir = torch.randn(hidden)
+        refusal_dir = mx.random.normal(shape=(hidden,))
         refusal_dir = refusal_dir / refusal_dir.norm()
-        pipeline._harmful_acts = {0: [torch.randn(hidden) + 2 * refusal_dir for _ in range(5)]}
-        pipeline._harmless_acts = {0: [torch.randn(hidden) - 2 * refusal_dir for _ in range(5)]}
+        pipeline._harmful_acts = {0: [mx.random.normal(shape=(hidden,)) + 2 * refusal_dir for _ in range(5)]}
+        pipeline._harmless_acts = {0: [mx.random.normal(shape=(hidden,)) - 2 * refusal_dir for _ in range(5)]}
 
         # Step 1: compute EGA directions
         pipeline._compute_expert_granular_directions()
@@ -2620,15 +2678,15 @@ class TestEGAExciseIntegration:
         assert len(pipeline._expert_directions[0]) > 0
 
         # Step 2: apply granular projection
-        shared_dir = torch.randn(hidden, 1)
+        shared_dir = mx.random.normal(shape=(hidden, 1,))
         shared_dir = shared_dir / shared_dir.norm()
 
-        orig_expert0 = moe.experts[0].down_proj.weight.data.clone()
+        orig_expert0 = moe.experts[0].down_proj.weight * 1
 
         count = pipeline._project_moe_experts_granular(
             moe, shared_dir, layer_idx=0,
         )
 
         assert count > 0
-        assert not torch.allclose(moe.experts[0].down_proj.weight.data, orig_expert0), \
+        assert not mx.allclose(moe.experts[0].down_proj.weight, orig_expert0), \
             "Expert weights should be modified by EGA"

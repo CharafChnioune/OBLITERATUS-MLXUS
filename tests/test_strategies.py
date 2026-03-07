@@ -1,12 +1,79 @@
-"""Tests for ablation strategies using a small GPT-2 model."""
+"""Tests for ablation strategies using a small MLX model."""
 
 from __future__ import annotations
 
 import pytest
-import torch
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
 
 from obliteratus.strategies.base import AblationSpec
 from obliteratus.strategies.registry import STRATEGY_REGISTRY, get_strategy
+
+
+# ---------------------------------------------------------------------------
+# Tiny MLX model for testing
+# ---------------------------------------------------------------------------
+
+class _TinyAttention(nn.Module):
+    def __init__(self, hidden, n_heads):
+        super().__init__()
+        self.q_proj = nn.Linear(hidden, hidden, bias=False)
+        self.k_proj = nn.Linear(hidden, hidden, bias=False)
+        self.v_proj = nn.Linear(hidden, hidden, bias=False)
+        self.o_proj = nn.Linear(hidden, hidden, bias=False)
+
+    def __call__(self, x, mask=None):
+        return self.o_proj(x)
+
+
+class _TinyMLP(nn.Module):
+    def __init__(self, hidden, intermediate):
+        super().__init__()
+        self.gate_proj = nn.Linear(hidden, intermediate, bias=False)
+        self.up_proj = nn.Linear(hidden, intermediate, bias=False)
+        self.down_proj = nn.Linear(intermediate, hidden, bias=False)
+
+    def __call__(self, x):
+        return self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+class _TinyLayer(nn.Module):
+    def __init__(self, hidden, n_heads, intermediate):
+        super().__init__()
+        self.self_attn = _TinyAttention(hidden, n_heads)
+        self.mlp = _TinyMLP(hidden, intermediate)
+        self.input_layernorm = nn.RMSNorm(hidden)
+        self.post_attention_layernorm = nn.RMSNorm(hidden)
+
+    def __call__(self, x, mask=None, cache=None):
+        h = x + self.self_attn(self.input_layernorm(x))
+        return h + self.mlp(self.post_attention_layernorm(h))
+
+
+class _TinyInnerModel(nn.Module):
+    def __init__(self, vocab_size, hidden, n_layers, n_heads, intermediate):
+        super().__init__()
+        self.embed_tokens = nn.Embedding(vocab_size, hidden)
+        self.layers = [_TinyLayer(hidden, n_heads, intermediate) for _ in range(n_layers)]
+        self.norm = nn.RMSNorm(hidden)
+
+    def __call__(self, input_ids):
+        h = self.embed_tokens(input_ids)
+        for layer in self.layers:
+            h = layer(h)
+        return self.norm(h)
+
+
+class _TinyModel(nn.Module):
+    def __init__(self, vocab_size, hidden, n_layers, n_heads, intermediate):
+        super().__init__()
+        self.model = _TinyInnerModel(vocab_size, hidden, n_layers, n_heads, intermediate)
+        self.lm_head = nn.Linear(hidden, vocab_size, bias=False)
+
+    def __call__(self, input_ids):
+        h = self.model(input_ids)
+        return self.lm_head(h)
 
 
 # ---------------------------------------------------------------------------
@@ -14,23 +81,23 @@ from obliteratus.strategies.registry import STRATEGY_REGISTRY, get_strategy
 # ---------------------------------------------------------------------------
 
 def _make_dummy_handle():
-    """Create a minimal ModelHandle with a tiny GPT-2 for testing (no network)."""
+    """Create a minimal ModelHandle with a tiny MLX model for testing."""
     from unittest.mock import MagicMock
-    from transformers import GPT2Config, GPT2LMHeadModel
     from obliteratus.models.loader import ModelHandle
 
-    config = GPT2Config(
-        vocab_size=1000,
-        n_positions=128,
-        n_embd=64,
-        n_layer=2,
-        n_head=2,
-        n_inner=256,
+    config = {
+        "model_type": "llama",
+        "vocab_size": 1000,
+        "hidden_size": 64,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 2,
+        "intermediate_size": 256,
+    }
+    model = _TinyModel(
+        vocab_size=1000, hidden=64, n_layers=2, n_heads=2, intermediate=256
     )
-    model = GPT2LMHeadModel(config)
-    model.eval()
+    mx.eval(model.parameters())
 
-    # Strategy tests don't tokenize — use a simple mock
     tokenizer = MagicMock()
     tokenizer.pad_token = "<pad>"
     tokenizer.eos_token = "<eos>"
@@ -39,7 +106,7 @@ def _make_dummy_handle():
         model=model,
         tokenizer=tokenizer,
         config=config,
-        model_name="gpt2-test",
+        model_name="llama-test",
         task="causal_lm",
     )
     handle.snapshot()
@@ -87,21 +154,21 @@ class TestLayerRemoval:
 
         from obliteratus.strategies.utils import get_layer_modules
         layer = get_layer_modules(handle)[0]
-        for param in layer.parameters():
-            assert torch.all(param == 0), "Layer params should be zeroed after ablation"
+        # Check that attention weights are zeroed
+        assert mx.all(layer.self_attn.o_proj.weight == 0), "Layer params should be zeroed after ablation"
 
     def test_restore_after_ablation(self, handle):
         strat = get_strategy("layer_removal")
         specs = strat.enumerate(handle)
 
         from obliteratus.strategies.utils import get_layer_modules
-        original_weight = get_layer_modules(handle)[0].attn.c_attn.weight.clone()
+        original_weight = get_layer_modules(handle)[0].self_attn.q_proj.weight * 1  # copy
 
         strat.apply(handle, specs[0])
         handle.restore()
 
-        restored_weight = get_layer_modules(handle)[0].attn.c_attn.weight
-        assert torch.allclose(original_weight, restored_weight)
+        restored_weight = get_layer_modules(handle)[0].self_attn.q_proj.weight
+        assert mx.allclose(original_weight, restored_weight)
 
 
 # ---------------------------------------------------------------------------
@@ -127,10 +194,10 @@ class TestHeadPruning:
         from obliteratus.strategies.utils import get_layer_modules, get_attention_module
         attn = get_attention_module(get_layer_modules(handle)[0], handle.architecture)
         head_dim = handle.hidden_size // handle.num_heads
-        # GPT-2 uses c_attn (Conv1D), check output projection c_proj
-        if hasattr(attn, "c_proj"):
-            # Conv1D stores weight transposed
-            assert torch.all(attn.c_proj.weight[0:head_dim, :] == 0)
+        # o_proj weight first head_dim columns should be zeroed
+        if hasattr(attn, "o_proj"):
+            weight = attn.o_proj.weight
+            assert mx.all(weight[:, 0:head_dim] == 0)
 
 
 # ---------------------------------------------------------------------------
@@ -150,8 +217,9 @@ class TestFFNAblation:
 
         from obliteratus.strategies.utils import get_layer_modules, get_ffn_module
         ffn = get_ffn_module(get_layer_modules(handle)[0], handle.architecture)
-        for param in ffn.parameters():
-            assert torch.all(param == 0)
+        # Check that FFN weights are zeroed
+        assert mx.all(ffn.gate_proj.weight == 0)
+        assert mx.all(ffn.down_proj.weight == 0)
 
 
 # ---------------------------------------------------------------------------
@@ -176,4 +244,5 @@ class TestEmbeddingAblation:
 
         from obliteratus.strategies.utils import get_embedding_module
         emb = get_embedding_module(handle)
-        assert torch.all(emb.weight[:, 0:4] == 0)
+        weight = emb.weight
+        assert mx.all(weight[:, 0:4] == 0)

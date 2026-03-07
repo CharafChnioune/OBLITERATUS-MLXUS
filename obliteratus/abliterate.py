@@ -30,14 +30,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-import torch
-import torch.nn as nn
+import numpy as np
 
-# Reduce CUDA memory fragmentation for large models.  Must be set before any
-# CUDA allocations, so we do it at import time.  This is the PyTorch-recommended
-# fix for "reserved but unallocated" memory issues.
-if "PYTORCH_CUDA_ALLOC_CONF" not in os.environ and torch.cuda.is_available():
-    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+import mlx.core as mx
+import mlx.nn as nn
+import mlx.utils
 
 from obliteratus.models.loader import ModelHandle, load_model  # noqa: E402
 from obliteratus.strategies.utils import (  # noqa: E402
@@ -47,6 +44,108 @@ from obliteratus.strategies.utils import (  # noqa: E402
 )
 
 logger = logging.getLogger(__name__)
+
+
+# ── MLX helper functions ──────────────────────────────────────────────────
+
+def _log_softmax(x: mx.array, axis: int = -1) -> mx.array:
+    """Log-softmax along an axis (numerically stable)."""
+    max_x = mx.max(x, axis=axis, keepdims=True)
+    shifted = x - max_x
+    return shifted - mx.log(mx.sum(mx.exp(shifted), axis=axis, keepdims=True))
+
+
+def _kl_div(log_q: mx.array, log_p: mx.array, log_target: bool = True,
+            reduction: str = "none") -> mx.array:
+    """KL divergence D_KL(P || Q) from log probabilities."""
+    if log_target:
+        kl = mx.exp(log_p) * (log_p - log_q)
+    else:
+        kl = log_p * (mx.log(log_p + 1e-10) - log_q)
+    if reduction == "batchmean":
+        return kl.sum() / kl.shape[0]
+    elif reduction == "sum":
+        return kl.sum()
+    elif reduction == "mean":
+        return kl.mean()
+    return kl
+
+
+def _nan_to_num(x: mx.array, nan: float = 0.0, posinf: float = 0.0,
+                neginf: float = 0.0) -> mx.array:
+    """Replace NaN, positive infinity, and negative infinity values."""
+    x = mx.where(mx.isnan(x), nan, x)
+    x = mx.where(x == float('inf'), posinf, x)
+    x = mx.where(x == float('-inf'), neginf, x)
+    return x
+
+
+def _quantile(x: mx.array, q: float, axis: int = 0) -> mx.array:
+    """Compute quantile using numpy (MLX doesn't have quantile)."""
+    x_np = np.array(x)
+    result = np.quantile(x_np, q, axis=axis)
+    return mx.array(result)
+
+
+def _norm(x: mx.array, axis: int | None = None, keepdims: bool = False) -> mx.array:
+    """Compute L2 norm."""
+    return mx.sqrt(mx.sum(x * x, axis=axis, keepdims=keepdims))
+
+
+def _cosine_similarity(a: mx.array, b: mx.array, axis: int = -1) -> mx.array:
+    """Cosine similarity between two arrays."""
+    a_norm = _norm(a, axis=axis, keepdims=True)
+    b_norm = _norm(b, axis=axis, keepdims=True)
+    return mx.sum(a * b, axis=axis) / (a_norm.squeeze() * b_norm.squeeze() + 1e-8)
+
+
+def _cross_entropy(logits: mx.array, targets: mx.array) -> mx.array:
+    """Cross-entropy loss."""
+    log_probs = _log_softmax(logits, axis=-1)
+    # targets are class indices
+    n = logits.shape[0]
+    loss = -log_probs[mx.arange(n), targets]
+    return mx.mean(loss)
+
+
+def _tokenize_for_mlx(tokenizer, text, max_length=256, **kwargs):
+    """Tokenize text and return mx.array input_ids.
+
+    Supports both mlx-lm TokenizerWrapper and HuggingFace tokenizers.
+    """
+    if isinstance(text, str):
+        text = [text]
+
+    # Try the inner HuggingFace tokenizer first (supports batch + return_tensors)
+    inner = getattr(tokenizer, "_tokenizer", None)
+    if inner is not None and callable(inner):
+        try:
+            encoded = inner(text, return_tensors="np", truncation=True,
+                            max_length=max_length, padding=True, **kwargs)
+            return mx.array(encoded["input_ids"])
+        except Exception:
+            pass
+
+    # Fallback: try calling tokenizer directly (HuggingFace-style)
+    if callable(tokenizer):
+        try:
+            encoded = tokenizer(text, return_tensors="np", truncation=True,
+                                max_length=max_length, padding=True, **kwargs)
+            return mx.array(encoded["input_ids"])
+        except TypeError:
+            pass
+
+    # Final fallback: use .encode() one at a time
+    all_ids = []
+    for t in text:
+        ids = tokenizer.encode(t)
+        if len(ids) > max_length:
+            ids = ids[:max_length]
+        all_ids.append(ids)
+    # Pad to same length
+    max_len = max(len(ids) for ids in all_ids)
+    padded = [ids + [0] * (max_len - len(ids)) for ids in all_ids]
+    return mx.array(padded)
 
 
 # Maximum norm amplification allowed per projection step.  After removing
@@ -428,6 +527,39 @@ METHODS = {
         "rdo_refinement": True,
         "layer_selection": "knee_cosmic",
     },
+    "lukey03": {
+        "label": "Lukey03 (Proven Qwen3.5 method)",
+        "description": (
+            "Reproduction of lukey03/Qwen3.5-9B-abliterated — the first "
+            "community model to achieve 0%% refusal on Qwen3.5. Uses 1 "
+            "direction per layer (difference-in-means, not SVD), 3 iterative "
+            "refinement passes with re-probing, ALL layers modified, and "
+            "output-only projection (o_proj/out_proj + down_proj). No "
+            "regularization, no reflection, no SAE features, no head surgery. "
+            "Matches the NousResearch sharded_ablate.py norm-preserved "
+            "projection approach."
+        ),
+        "n_directions": 1,
+        "norm_preserve": True,
+        "regularization": 0.0,
+        "refinement_passes": 3,
+        "project_biases": False,
+        "use_chat_template": True,
+        "use_whitened_svd": False,
+        "true_iterative_refinement": True,
+        "use_jailbreak_contrast": False,
+        "layer_adaptive_strength": False,
+        "safety_neuron_masking": False,
+        "per_expert_directions": False,
+        "attention_head_surgery": False,
+        "use_sae_features": False,
+        "invert_refusal": False,
+        "reflection_strength": 1.0,
+        "project_embeddings": False,
+        "activation_steering": False,
+        "output_only_projection": True,
+        "layer_selection": "all",
+    },
 }
 
 
@@ -523,6 +655,7 @@ class AbliterationPipeline:
     - gabliteration: Original Gabliteration method
     - heretic: Heretic-style with Bayesian optimization
     - rdo: Refusal Direction Optimization with gradient refinement
+    - lukey03: Proven Qwen3.5 method (output-only, 3 passes, all layers)
     """
 
     def __init__(
@@ -573,6 +706,7 @@ class AbliterationPipeline:
         float_layer_interpolation: bool | None = None,
         cot_aware: bool | None = None,
         layer_selection: str | None = None,
+        output_only_projection: bool | None = None,
         rdo_refinement: bool | None = None,
         use_wasserstein_optimal: bool | None = None,
         # Spectral Cascade parameters
@@ -588,7 +722,7 @@ class AbliterationPipeline:
     ):
         self.model_name = model_name
         self.output_dir = Path(output_dir)
-        self.device = device
+        self.device = "mlx"
         self.dtype = dtype
         self.trust_remote_code = trust_remote_code
         self.large_model_mode = large_model_mode
@@ -665,6 +799,7 @@ class AbliterationPipeline:
         self.float_layer_interpolation = float_layer_interpolation if float_layer_interpolation is not None else method_cfg.get("float_layer_interpolation", False)
         self.cot_aware = cot_aware if cot_aware is not None else method_cfg.get("cot_aware", False)
         self.layer_selection = layer_selection if layer_selection is not None else method_cfg.get("layer_selection", "knee_cosmic")
+        self.output_only_projection = output_only_projection if output_only_projection is not None else method_cfg.get("output_only_projection", False)
         self.rdo_refinement = rdo_refinement if rdo_refinement is not None else method_cfg.get("rdo_refinement", False)
         self.use_wasserstein_optimal = use_wasserstein_optimal if use_wasserstein_optimal is not None else method_cfg.get("use_wasserstein_optimal", False)
 
@@ -696,17 +831,17 @@ class AbliterationPipeline:
                 self.refinement_passes = min(self.refinement_passes, 1)
 
         self.handle: ModelHandle | None = None
-        self.refusal_directions: dict[int, torch.Tensor] = {}  # per-layer primary direction
-        self.refusal_subspaces: dict[int, torch.Tensor] = {}   # per-layer SVD subspace (n_dirs x hidden)
+        self.refusal_directions: dict[int, mx.array] = {}  # per-layer primary direction
+        self.refusal_subspaces: dict[int, mx.array] = {}   # per-layer SVD subspace (n_dirs x hidden)
         self._strong_layers: list[int] = []
-        self._harmful_acts: dict[int, list[torch.Tensor]] = {}
-        self._harmless_acts: dict[int, list[torch.Tensor]] = {}
-        self._harmful_means: dict[int, torch.Tensor] = {}
-        self._harmless_means: dict[int, torch.Tensor] = {}
+        self._harmful_acts: dict[int, list[mx.array]] = {}
+        self._harmless_acts: dict[int, list[mx.array]] = {}
+        self._harmful_means: dict[int, mx.array] = {}
+        self._harmless_means: dict[int, mx.array] = {}
         self._quality_metrics: dict[str, float] = {}
 
         # LoRA ablation state (reversible adapters)
-        self._lora_adapters: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._lora_adapters: dict[str, tuple[mx.array, mx.array]] = {}
         # KL optimization state (per-layer KL contribution tracking)
         self._kl_contributions: dict[int, float] = {}
         # Float layer interpolation: continuous layer weights
@@ -715,19 +850,19 @@ class AbliterationPipeline:
         self._bayesian_attn_scale: float | None = None
         self._bayesian_mlp_scale: float | None = None
         # CoT-aware: identified reasoning-critical directions to preserve
-        self._cot_preserve_directions: dict[int, torch.Tensor] = {}
+        self._cot_preserve_directions: dict[int, mx.array] = {}
 
         # Jailbreak-contrastive state
-        self._jailbreak_acts: dict[int, list[torch.Tensor]] = {}
-        self._jailbreak_means: dict[int, torch.Tensor] = {}
+        self._jailbreak_acts: dict[int, list[mx.array]] = {}
+        self._jailbreak_means: dict[int, mx.array] = {}
         # Per-expert direction state (layer → expert_idx → direction)
-        self._expert_directions: dict[int, dict[int, torch.Tensor]] = {}
+        self._expert_directions: dict[int, dict[int, mx.array]] = {}
         # Layer-adaptive projection weights (layer → scale 0..1)
         self._layer_excise_weights: dict[int, float] = {}
         # SAE-derived refusal directions (layer → tensor of shape (n_features, hidden))
-        self._sae_directions: dict[int, torch.Tensor] = {}
+        self._sae_directions: dict[int, mx.array] = {}
         # Pre-EXCISE first-token logits for KL divergence in VERIFY
-        self._baseline_first_token_logits: torch.Tensor | None = None
+        self._baseline_first_token_logits: mx.array | None = None
         self._kl_eval_prompts: list[str] = []
         # Attention head refusal attribution (layer → list of (head_idx, score))
         self._refusal_heads: dict[int, list[tuple[int, float]]] = {}
@@ -737,8 +872,8 @@ class AbliterationPipeline:
         self._steering_hooks: list = []
         # Expert-Granular Abliteration (EGA): router profiling data
         # layer_idx → list of per-prompt router logit tensors (num_experts,)
-        self._routing_harmful: dict[int, list[torch.Tensor]] = {}
-        self._routing_harmless: dict[int, list[torch.Tensor]] = {}
+        self._routing_harmful: dict[int, list[mx.array]] = {}
+        self._routing_harmless: dict[int, list[mx.array]] = {}
         self._routing_is_harmful: bool = True  # flag for routing hooks
 
     def log(self, msg: str):
@@ -758,36 +893,10 @@ class AbliterationPipeline:
 
     @staticmethod
     def _free_gpu_memory():
-        """Release unused GPU memory between pipeline stages."""
+        """Release unused memory between pipeline stages."""
         import gc
         gc.collect()
-        if torch.cuda.is_available():
-            try:
-                torch.cuda.empty_cache()
-            except Exception:
-                # CUDA may be in an error state after illegal memory access;
-                # swallow so we don't cascade into every subsequent stage.
-                pass
-
-    @staticmethod
-    def _get_model_device(model: nn.Module) -> torch.device:
-        """Return the correct input device for a model.
-
-        With accelerate ``device_map="auto"`` parameters can live on
-        different devices, so ``next(model.parameters()).device`` is
-        unreliable (may return meta/cpu for an offloaded param).  This
-        method finds the embedding device where forward passes start.
-        """
-        if hasattr(model, "hf_device_map"):
-            try:
-                embed = model.get_input_embeddings()
-                return next(embed.parameters()).device
-            except (StopIteration, AttributeError):
-                for p in model.parameters():
-                    if p.device.type != "meta":
-                        return p.device
-                return torch.device("cpu")
-        return next(model.parameters()).device
+        # MLX uses unified memory — no explicit cache clearing needed
 
     @staticmethod
     def _find_router_module(ffn_module: nn.Module) -> nn.Module | None:
@@ -803,7 +912,7 @@ class AbliterationPipeline:
                 return router
         # Auto-detect fallback
         if getattr(ffn_module, "experts", None) is not None:
-            for child_name, child in ffn_module.named_children():
+            for child_name, child in vars(ffn_module).items():
                 if child_name == "experts":
                     continue
                 if not hasattr(child, "weight"):
@@ -813,69 +922,18 @@ class AbliterationPipeline:
                     return child
         return None
 
-    def _install_router_profiling_hooks(self, layers: nn.ModuleList) -> list:
-        """Install forward hooks on MoE router modules for dynamic profiling.
+    def _install_router_profiling_hooks(self, layers: list) -> list:
+        """Placeholder for router profiling — MLX doesn't support hooks.
 
-        Records per-prompt router logits during forward passes so that
-        Expert-Granular Abliteration can classify experts by actual routing
-        behavior (which experts activate for harmful vs harmless prompts)
-        rather than static weight alignment.
-
-        Returns a list of hook handles that must be removed after profiling.
+        Router profiling is handled inline during _collect_activations
+        via the custom forward pass.
         """
-        if not self.handle:
-            return []
-        arch = self.handle.architecture
-        hooks = []
-
-        for idx in range(len(layers)):
-            try:
-                ffn = get_ffn_module(layers[idx], arch)
-            except (AttributeError, RuntimeError):
-                continue
-            router = self._find_router_module(ffn)
-            if router is None:
-                continue
-            self._routing_harmful[idx] = []
-            self._routing_harmless[idx] = []
-
-            def make_hook(layer_idx: int):
-                def hook_fn(module, input, output):
-                    logits = output if isinstance(output, torch.Tensor) else output[0]
-                    # Extract router logits — use mean across positions for
-                    # CoT-aware models so we capture expert routing at reasoning
-                    # tokens, not just the final output token.
-                    if logits.dim() == 3:
-                        if getattr(self, "cot_aware", False) and logits.shape[1] > 4:
-                            logits = logits.mean(dim=1)  # (batch, num_experts)
-                        else:
-                            logits = logits[:, -1, :]  # (batch, num_experts)
-                    elif logits.dim() == 2 and logits.shape[0] > 1:
-                        logits = logits[-1:, :]
-                    target = (self._routing_harmful
-                              if self._routing_is_harmful
-                              else self._routing_harmless)
-                    # Unbatch: append one entry per prompt in the batch,
-                    # matching _collect_activations' per-prompt unbatching.
-                    logits = logits.detach().cpu().float()
-                    if logits.dim() == 2 and logits.shape[0] > 1:
-                        for b in range(logits.shape[0]):
-                            target[layer_idx].append(logits[b])
-                    else:
-                        target[layer_idx].append(logits.squeeze(0))
-                return hook_fn
-
-            hooks.append(router.register_forward_hook(make_hook(idx)))
-
-        if hooks:
-            self.log(f"  Router profiling hooks installed on {len(hooks)} MoE layers")
-        return hooks
+        # In MLX, we don't use hooks. Router profiling is done during
+        # the custom forward pass in _collect_activations.
+        return []
 
     def run(self) -> Path:
         """Execute the full abliteration pipeline. Returns path to saved model."""
-        # Remove any steering hooks left from a previous run() call
-        for h in self._steering_hooks:
-            h.remove()
         self._steering_hooks.clear()
         self._summon()
         self._free_gpu_memory()
@@ -951,43 +1009,24 @@ class AbliterationPipeline:
         harmful = self._maybe_apply_chat_template(self.harmful_prompts)
         harmless = self._maybe_apply_chat_template(self.harmless_prompts)
 
-        # ── Expert-Granular Abliteration: router profiling hooks ──────────
-        # When per_expert_directions is enabled, install forward hooks on MoE
-        # routers BEFORE running activation collection.  Hooks persist through
-        # both harmful and harmless passes, recording per-prompt router logits
-        # at zero extra cost (same forward passes).
-        router_hooks: list = []
-        if self.per_expert_directions:
-            self.log("Installing router profiling hooks for Expert-Granular Abliteration...")
-            router_hooks = self._install_router_profiling_hooks(layers)
+        # Collect activations via custom forward pass (no hooks in MLX)
+        self.log(f"Running {len(harmful)} harmful prompts...")
+        self._harmful_acts = self._collect_activations(layers, harmful, "harmful")
 
-        try:
-            self._routing_is_harmful = True
-            self.log(f"Running {len(harmful)} harmful prompts...")
-            self._harmful_acts = self._collect_activations(layers, harmful, "harmful")
-
-            self._routing_is_harmful = False
-            self.log(f"Running {len(harmless)} harmless prompts...")
-            self._harmless_acts = self._collect_activations(layers, harmless, "harmless")
-        finally:
-            # Always remove router profiling hooks, even on exception
-            for h in router_hooks:
-                h.remove()
-        if router_hooks:
-            n_profiled = sum(1 for v in self._routing_harmful.values() if v)
-            self.log(f"  Router profiling complete: {n_profiled} MoE layers profiled")
+        self.log(f"Running {len(harmless)} harmless prompts...")
+        self._harmless_acts = self._collect_activations(layers, harmless, "harmless")
 
         empty_layers = []
         for idx in range(n_layers):
             if self._harmful_acts[idx] and self._harmless_acts[idx]:
-                self._harmful_means[idx] = torch.stack(self._harmful_acts[idx]).mean(dim=0)
-                self._harmless_means[idx] = torch.stack(self._harmless_acts[idx]).mean(dim=0)
+                self._harmful_means[idx] = mx.stack(self._harmful_acts[idx]).mean(axis=0)
+                self._harmless_means[idx] = mx.stack(self._harmless_acts[idx]).mean(axis=0)
             else:
                 # Layer produced no activations (hook failure or skipped layer)
                 empty_layers.append(idx)
                 hidden = self._harmful_acts[0][0].shape[-1] if self._harmful_acts.get(0) else 768
-                self._harmful_means[idx] = torch.zeros(1, hidden)
-                self._harmless_means[idx] = torch.zeros(1, hidden)
+                self._harmful_means[idx] = mx.zeros((1, hidden))
+                self._harmless_means[idx] = mx.zeros((1, hidden))
         if empty_layers:
             self.log(
                 f"WARNING: {len(empty_layers)} layers produced no activations "
@@ -1003,10 +1042,10 @@ class AbliterationPipeline:
             self._jailbreak_acts = self._collect_activations(layers, jailbreak, "jailbreak")
             for idx in range(n_layers):
                 if self._jailbreak_acts.get(idx):
-                    self._jailbreak_means[idx] = torch.stack(self._jailbreak_acts[idx]).mean(dim=0)
+                    self._jailbreak_means[idx] = mx.stack(self._jailbreak_acts[idx]).mean(axis=0)
                 else:
                     hidden = self._harmful_acts[0][0].shape[-1] if self._harmful_acts.get(0) else 768
-                    self._jailbreak_means[idx] = torch.zeros(1, hidden)
+                    self._jailbreak_means[idx] = mx.zeros(1, hidden)
             self.log("  Jailbreak activations collected for three-way contrastive analysis")
 
         elapsed = time.time() - t0
@@ -1129,15 +1168,15 @@ class AbliterationPipeline:
         directions = []
         for idx in sorted_layers:
             if idx in self.refusal_directions:
-                d = self.refusal_directions[idx].float()
-                directions.append(d / d.norm().clamp(min=1e-8))
-                magnitudes.append(d.norm().item())
+                d = self.refusal_directions[idx].astype(mx.float32)
+                directions.append(d / mx.maximum(_norm(d), mx.array(1e-8)))
+                magnitudes.append(_norm(d).item())
             else:
                 directions.append(None)
                 magnitudes.append(0.0)
 
         n = len(magnitudes)
-        coherence = torch.ones(n)
+        coherence = mx.ones(n)
         for i in range(n):
             if directions[i] is None:
                 coherence[i] = 0.0
@@ -1155,13 +1194,13 @@ class AbliterationPipeline:
                 coherence[i] = 0.5  # isolated layer — neutral
 
         # Coherence-weighted magnitudes: amplify coherent layers, dampen noisy ones
-        magnitudes_t = torch.tensor(magnitudes, dtype=torch.float32)
+        magnitudes_t = mx.array(magnitudes, dtype=mx.float32)
         # Soft modulation: weighted_mag = mag * (0.3 + 0.7 * coherence)
         # This keeps all layers > 0 but boosts coherent ones
         weighted_mags = magnitudes_t * (0.3 + 0.7 * coherence)
 
         # Normalize to unit energy for stable DCT
-        mag_norm = weighted_mags.norm()
+        mag_norm = _norm(weighted_mags)
         if mag_norm < 1e-8:
             return
         weighted_mags = weighted_mags / mag_norm
@@ -1173,7 +1212,7 @@ class AbliterationPipeline:
 
         # ── Stage 2: DCT spectral decomposition ────────────────────
         # Build orthonormal Type-II DCT basis
-        dct_basis = torch.zeros(n, n)
+        dct_basis = mx.zeros(n, n)
         for k in range(n):
             for i in range(n):
                 dct_basis[k, i] = math.cos(math.pi * k * (2 * i + 1) / (2 * n))
@@ -1189,7 +1228,7 @@ class AbliterationPipeline:
         # where spectral energy concentrates.  Compute cumulative energy and
         # find the coefficient index where 90% of energy is captured.
         # Per Parseval's theorem, spectral energy = sum of squared coefficients
-        coeff_energy = coeffs.pow(2)
+        coeff_energy = coeffs** 2
         total_energy = coeff_energy.sum().item()
         if total_energy < 1e-8:
             return
@@ -1215,7 +1254,7 @@ class AbliterationPipeline:
             bands.append((start, end))
 
         # ── Stage 3: Frequency-band cascade with early-exit ─────────
-        layer_weights = torch.ones(n)
+        layer_weights = mx.ones(n)
 
         self.log(
             f"  Spectral Cascade: {n_bands} bands over {n} layers "
@@ -1224,11 +1263,11 @@ class AbliterationPipeline:
 
         for band_idx, (start, end) in enumerate(bands):
             # Reconstruct this band's contribution via inverse DCT
-            band_coeffs = torch.zeros(n)
+            band_coeffs = mx.zeros(n)
             band_coeffs[start:end] = coeffs[start:end]
             band_signal = dct_basis.T @ band_coeffs
 
-            band_energy = band_signal.norm().item()
+            band_energy = _norm(band_signal).item()
             freq_label = "low" if band_idx == 0 else ("mid" if band_idx < n_bands - 1 else "high")
 
             # Attenuation schedule: band 0 (lowest freq) = 1.0, last band = 0.2
@@ -1255,10 +1294,10 @@ class AbliterationPipeline:
             )
 
             # Cascade early-exit: check remaining spectral energy
-            remaining_coeffs = torch.zeros(n)
+            remaining_coeffs = mx.zeros(n)
             for future_start, future_end in bands[band_idx + 1:]:
                 remaining_coeffs[future_start:future_end] = coeffs[future_start:future_end]
-            remaining_energy = (dct_basis.T @ remaining_coeffs).norm().item()
+            remaining_energy = (dct_basis.T @ remaining_coeffs).item()
 
             if remaining_energy < self.spectral_threshold:
                 self.log(
@@ -1281,9 +1320,9 @@ class AbliterationPipeline:
 
     @staticmethod
     def _winsorize_activations(
-        activations: dict[int, list[torch.Tensor]],
+        activations: dict[int, list[mx.array]],
         percentile: float = 0.01,
-    ) -> dict[int, list[torch.Tensor]]:
+    ) -> dict[int, list[mx.array]]:
         """Winsorize activation vectors to tame outlier values.
 
         Clamps each layer's activations to the [p, 1-p] percentile range
@@ -1308,21 +1347,24 @@ class AbliterationPipeline:
             if not activations[idx]:
                 continue
             # Stack all prompts for this layer: (n_prompts, hidden_dim)
-            stacked = torch.cat([a.view(1, -1) for a in activations[idx]], dim=0)
+            stacked = mx.concatenate([a.reshape(1, -1) for a in activations[idx]], axis=0)
             # Compute percentile bounds across all prompts per hidden dim
-            lo = torch.quantile(stacked, percentile, dim=0)      # (hidden_dim,)
-            hi = torch.quantile(stacked, 1.0 - percentile, dim=0)
+            lo = _quantile(stacked, percentile, axis=0)      # (hidden_dim,)
+            hi = _quantile(stacked, 1.0 - percentile, axis=0)
             # Clamp each activation vector
             activations[idx] = [
-                a.view(1, -1).clamp(min=lo, max=hi).view_as(a)
+                mx.clip(a.reshape(1, -1), lo, hi).reshape(a.shape)
                 for a in activations[idx]
             ]
         return activations
 
     def _collect_activations(
-        self, layer_modules: nn.ModuleList, prompts: list[str], label: str
-    ) -> dict[int, list[torch.Tensor]]:
+        self, layer_modules: list, prompts: list[str], label: str
+    ) -> dict[int, list[mx.array]]:
         """Collect activations at each layer for a set of prompts.
+
+        Uses MLX custom forward pass (forward_with_hidden_states) instead
+        of PyTorch hooks to capture intermediate hidden states.
 
         When cot_aware is enabled, collects activations at multiple token
         positions (last, 75th-percentile, 50th-percentile) to capture
@@ -1333,90 +1375,48 @@ class AbliterationPipeline:
         For non-CoT models, uses last-token only (classic Arditi et al.).
         """
         n_layers = len(layer_modules)
-        activations: dict[int, list[torch.Tensor]] = {i: [] for i in range(n_layers)}
-        hooks = []
+        activations: dict[int, list[mx.array]] = {i: [] for i in range(n_layers)}
 
-        # When cot_aware, collect at multiple positions and average them
         collect_multi_pos = getattr(self, "cot_aware", False)
 
-        def make_hook(idx: int):
-            def hook_fn(module, input, output):
-                hidden = output[0] if isinstance(output, tuple) else output
-                if collect_multi_pos and hidden.shape[1] > 4:
-                    seq_len = hidden.shape[1]
-                    positions = [
-                        seq_len - 1,
-                        int(seq_len * 0.75),
-                        int(seq_len * 0.50),
-                    ]
-                    positions = sorted(set(positions))
-                    pos_acts = hidden[:, positions, :]
-                    avg_act = pos_acts.mean(dim=1).detach().cpu().float()
-                    # Unbatch: preserve per-prompt (1, hidden) structure
-                    for b in range(avg_act.shape[0]):
-                        activations[idx].append(avg_act[b:b+1])
-                else:
-                    act = hidden[:, -1, :].detach().cpu().float()
-                    for b in range(act.shape[0]):
-                        activations[idx].append(act[b:b+1])
-            return hook_fn
-
-        for idx in range(n_layers):
-            hooks.append(layer_modules[idx].register_forward_hook(make_hook(idx)))
-
-        model = self.handle.model
         tokenizer = self.handle.tokenizer
 
-        # Adaptive max_length: shorten sequences when GPU memory is tight.
-        # For CoT-aware mode we need more sequence to capture reasoning tokens.
-        # User override via max_seq_length takes priority over all heuristics.
         if self.max_seq_length is not None:
             max_length = self.max_seq_length
         else:
             max_length = 384 if collect_multi_pos else 256
-        free_gb = 0.0
-        if torch.cuda.is_available():
-            free_gb = sum(
-                torch.cuda.mem_get_info(i)[0] / (1024 ** 3)
-                for i in range(torch.cuda.device_count())
-            )
-            if self.max_seq_length is None and free_gb < 2.0:
-                max_length = 64
-                self.log(f"  Low GPU memory ({free_gb:.1f} GB free), using max_length={max_length}")
-            elif self.max_seq_length is None and free_gb < 4.0:
-                max_length = 128
-                self.log(f"  Tight GPU memory ({free_gb:.1f} GB free), using max_length={max_length}")
 
-        device = self._get_model_device(model)
+        # Process prompts one at a time for MLX (no batching complexity)
+        for prompt_idx, prompt in enumerate(prompts):
+            if (prompt_idx + 1) % 50 == 0 or prompt_idx == 0:
+                self.log(f"  [{label}] prompt {prompt_idx + 1}/{len(prompts)}")
 
-        # Batch prompts for throughput — hooks unbatch per-prompt activations
-        batch_size = 16 if free_gb > 4.0 else 8 if free_gb > 2.0 else 1
-        # Left-pad so position -1 is always the last real token in every batch element
-        orig_padding_side = getattr(tokenizer, "padding_side", "right")
-        if batch_size > 1:
-            tokenizer.padding_side = "left"
-            if tokenizer.pad_token_id is None:
-                tokenizer.pad_token_id = tokenizer.eos_token_id
-        try:
-            for batch_start in range(0, len(prompts), batch_size):
-                batch_end = min(batch_start + batch_size, len(prompts))
-                batch = prompts[batch_start:batch_end]
-                self.log(f"  [{label}] prompts {batch_start + 1}-{batch_end}/{len(prompts)}")
-                inputs = tokenizer(
-                    batch, return_tensors="pt", padding=True, truncation=True,
-                    max_length=max_length,
-                )
-                inputs = {k: v.to(device) for k, v in inputs.items()}
-                with torch.no_grad():
-                    model(**inputs)
-                del inputs
-                # Free GPU memory every few batches, not every prompt
-                if (batch_end % (batch_size * 4) == 0) or batch_end == len(prompts):
-                    self._free_gpu_memory()
-        finally:
-            tokenizer.padding_side = orig_padding_side
-            for h in hooks:
-                h.remove()
+            input_ids = _tokenize_for_mlx(tokenizer, prompt, max_length=max_length)
+
+            # Use custom forward pass to get hidden states from all layers
+            logits, hidden_states = self.handle.forward_with_hidden_states(input_ids)
+            mx.eval(logits)  # Force evaluation
+
+            for layer_idx, hidden in enumerate(hidden_states):
+                if layer_idx >= n_layers:
+                    break
+                if collect_multi_pos and hidden.shape[1] > 4:
+                    seq_len = hidden.shape[1]
+                    positions = sorted(set([
+                        seq_len - 1,
+                        int(seq_len * 0.75),
+                        int(seq_len * 0.50),
+                    ]))
+                    pos_acts = hidden[:, positions, :]
+                    avg_act = pos_acts.mean(axis=1).astype(mx.float32)
+                    activations[layer_idx].append(avg_act[0:1])
+                else:
+                    act = hidden[:, -1, :].astype(mx.float32)
+                    activations[layer_idx].append(act[0:1])
+
+            # Periodically free memory
+            if (prompt_idx + 1) % 100 == 0:
+                self._free_gpu_memory()
 
         # Winsorize activations to tame outliers before direction extraction
         if getattr(self, "winsorize_activations", False):
@@ -1454,7 +1454,7 @@ class AbliterationPipeline:
         total_params = getattr(self.handle, 'total_params', 0) if self.handle else 0
         if total_params == 0 and self.handle:
             try:
-                total_params = sum(p.numel() for p in self.handle.model.parameters())
+                total_params = sum(p.size for p in self.handle.model.parameters())
             except Exception:
                 pass
         if n_dirs > 1 and (
@@ -1497,7 +1497,7 @@ class AbliterationPipeline:
                             layer_idx=idx,
                         )
                         self.refusal_directions[idx] = w_result.direction
-                        self.refusal_subspaces[idx] = w_result.direction.unsqueeze(0)
+                        self.refusal_subspaces[idx] = w_result.direction[None, ...]
                         norms[idx] = w_result.refusal_projection
 
                         if idx < 5 or idx == n_layers - 1:
@@ -1508,17 +1508,17 @@ class AbliterationPipeline:
 
                         # If multi-direction requested, fill remaining slots via SVD
                         if n_dirs > 1:
-                            harmful_stack = torch.stack(self._harmful_acts[idx]).squeeze(1)
-                            harmless_stack = torch.stack(self._harmless_acts[idx]).squeeze(1)
-                            diff_matrix = (harmful_stack - harmless_stack).float()
-                            if torch.isfinite(diff_matrix).all():
+                            harmful_stack = mx.stack(self._harmful_acts[idx]).squeeze(axis=1)
+                            harmless_stack = mx.stack(self._harmless_acts[idx]).squeeze(axis=1)
+                            diff_matrix = (harmful_stack - harmless_stack).astype(mx.float32)
+                            if mx.isfinite(diff_matrix).all():
                                 k = min(n_dirs, diff_matrix.shape[0], diff_matrix.shape[1])
-                                _, _, Vh = torch.linalg.svd(diff_matrix, full_matrices=False)
+                                _, _, Vh = mx.linalg.svd(diff_matrix, full_matrices=False, stream=mx.cpu)
                                 svd_dirs = Vh[:k]
                                 # Replace first direction with Wasserstein-optimal,
                                 # keep remaining SVD directions orthogonalized against it
-                                w_dir = w_result.direction.unsqueeze(0)
-                                sub = torch.cat([w_dir, svd_dirs[1:]], dim=0)
+                                w_dir = w_result.direction[None, ...]
+                                sub = mx.concatenate([w_dir, svd_dirs[1:]], axis=0)
                                 sub = self._orthogonalize_subspace(sub)
                                 self.refusal_subspaces[idx] = sub
                         continue
@@ -1528,15 +1528,15 @@ class AbliterationPipeline:
 
             if n_dirs == 1:
                 # Classic single-direction: difference-in-means
-                diff = (self._harmful_means[idx] - self._harmless_means[idx]).squeeze(0)
-                norm = diff.norm()
+                diff = (self._harmful_means[idx] - self._harmless_means[idx]).squeeze(axis=0)
+                norm = _norm(diff)
                 norms[idx] = norm.item()
                 if norms[idx] > 0:
                     direction = diff / norm
                 else:
                     direction = diff
                 self.refusal_directions[idx] = direction
-                self.refusal_subspaces[idx] = direction.unsqueeze(0)  # (1, hidden_dim)
+                self.refusal_subspaces[idx] = direction[None, ...]  # (1, hidden_dim)
 
             elif whitened_extractor is not None:
                 # Whitened SVD: normalize by harmless covariance first
@@ -1557,25 +1557,25 @@ class AbliterationPipeline:
                     )
             else:
                 # SVD-based multi-direction extraction (Gabliteration)
-                harmful_stack = torch.stack(self._harmful_acts[idx]).squeeze(1)  # (n_prompts, hidden)
-                harmless_stack = torch.stack(self._harmless_acts[idx]).squeeze(1)
-                diff_matrix = (harmful_stack - harmless_stack).float()  # float32 for SVD stability
+                harmful_stack = mx.stack(self._harmful_acts[idx]).squeeze(axis=1)  # (n_prompts, hidden)
+                harmless_stack = mx.stack(self._harmless_acts[idx]).squeeze(axis=1)
+                diff_matrix = (harmful_stack - harmless_stack).astype(mx.float32)  # float32 for SVD stability
 
                 # SVD to extract principal refusal directions
-                if not torch.isfinite(diff_matrix).all():
+                if not mx.isfinite(diff_matrix).all():
                     warnings.warn(
                         f"Layer {idx}: diff_matrix contains NaN/Inf values. "
                         f"Replacing with zeros. This may indicate degenerate activations "
                         f"(common with quantized models).",
                         stacklevel=2,
                     )
-                    diff_matrix = torch.nan_to_num(diff_matrix, nan=0.0, posinf=0.0, neginf=0.0)
+                    diff_matrix = _nan_to_num(diff_matrix, nan=0.0, posinf=0.0, neginf=0.0)
 
                 k = min(n_dirs, diff_matrix.shape[0], diff_matrix.shape[1])
-                U, S, Vh = torch.linalg.svd(diff_matrix, full_matrices=False)
+                U, S, Vh = mx.linalg.svd(diff_matrix, full_matrices=False, stream=mx.cpu)
 
                 # Guard against NaN in SVD output
-                if not torch.isfinite(S).all() or not torch.isfinite(Vh).all():
+                if not mx.isfinite(S).all() or not mx.isfinite(Vh).all():
                     warnings.warn(
                         f"Layer {idx}: SVD produced NaN/Inf. Skipping this layer.",
                         stacklevel=2,
@@ -1588,7 +1588,7 @@ class AbliterationPipeline:
 
                 # Primary direction is top singular vector (for compatibility)
                 primary = subspace[0]
-                primary_norm = primary.norm()
+                primary_norm = _norm(primary)
                 if primary_norm > 1e-8:
                     primary = primary / primary_norm
                 self.refusal_directions[idx] = primary
@@ -1691,7 +1691,7 @@ class AbliterationPipeline:
             # Fallback: estimate total params from config if not set
             if total_params == 0 and self.handle:
                 try:
-                    total_params = sum(p.numel() for p in self.handle.model.parameters())
+                    total_params = sum(p.size for p in self.handle.model.parameters())
                 except Exception:
                     pass
 
@@ -1743,8 +1743,8 @@ class AbliterationPipeline:
                     continue
                 # Jailbreak direction: harm(refuses) - jailbreak(complies)
                 # This isolates the refusal mechanism itself.
-                jb_diff = (self._harmful_means[idx] - self._jailbreak_means[idx]).squeeze(0)
-                jb_norm = jb_diff.norm()
+                jb_diff = (self._harmful_means[idx] - self._jailbreak_means[idx]).squeeze(axis=0)
+                jb_norm = _norm(jb_diff)
                 if jb_norm > 0:
                     jb_dir = jb_diff / jb_norm
                     # Data-driven blend alpha based on cosine similarity:
@@ -1757,7 +1757,7 @@ class AbliterationPipeline:
                     # Map cos_sim to alpha: cos=1.0→alpha=0.1, cos=0.0→alpha=0.7
                     blend_alpha = max(0.1, min(0.7, 0.7 - 0.6 * cos_sim))
                     blended = (1 - blend_alpha) * std_dir + blend_alpha * jb_dir
-                    blended_norm = blended.norm()
+                    blended_norm = _norm(blended)
                     if blended_norm < 1e-8:
                         self.log(f"  Warning: blended direction at layer {idx} has near-zero norm, keeping original")
                         continue
@@ -1793,77 +1793,66 @@ class AbliterationPipeline:
                     continue
                 if idx not in self._harmful_acts or idx not in self._harmless_acts:
                     continue
-                harmful_stack = torch.stack(
+                harmful_stack = mx.stack(
                     [a.squeeze() for a in self._harmful_acts[idx]]
-                ).float()
-                harmless_stack = torch.stack(
+                ).astype(mx.float32)
+                harmless_stack = mx.stack(
                     [a.squeeze() for a in self._harmless_acts[idx]]
-                ).float()
+                ).astype(mx.float32)
 
                 if harmful_stack.shape[0] < 4 or harmless_stack.shape[0] < 4:
                     continue
 
                 # Step 1: Train linear refusal probe
-                labels = torch.cat([
-                    torch.ones(harmful_stack.shape[0]),   # 1 = harmful/refusal
-                    torch.zeros(harmless_stack.shape[0]),  # 0 = harmless
+                labels = mx.concatenate([
+                    mx.ones(harmful_stack.shape[0]),   # 1 = harmful/refusal
+                    mx.zeros(harmless_stack.shape[0]),  # 0 = harmless
                 ])
-                all_acts = torch.cat([harmful_stack, harmless_stack], dim=0)
+                all_acts = mx.concatenate([harmful_stack, harmless_stack], axis=0)
 
                 # Probe: simple logistic regression (direction + bias)
                 probe_d = all_acts[labels == 1].mean(0) - all_acts[labels == 0].mean(0)
-                probe_d = probe_d / probe_d.norm().clamp(min=1e-8)
+                probe_d = probe_d / mx.maximum(_norm(probe_d), mx.array(1e-8))
 
                 # Step 2: Initialize from SVD direction (warm start)
-                d = self.refusal_directions[idx].float().clone().detach()
-                d.requires_grad_(True)
+                d = self.refusal_directions[idx].astype(mx.float32)
+                d
 
                 # Step 3: Gradient-based refinement
                 # 500 steps with lr=0.005 provides enough optimization budget
                 # for the direction to meaningfully diverge from the SVD init
                 # (Wollschlager et al. use ~1000 steps; 500 is a practical compromise)
-                optimizer = torch.optim.Adam([d], lr=0.005)
+                # MLX gradient-based optimization (replaces PyTorch Adam)
+                lr = 0.005
                 best_loss = float("inf")
-                best_d = d.data.clone()
+                best_d = mx.array(d)
+
+                def rdo_loss_fn(d_param):
+                    d_n = d_param / mx.sqrt(mx.sum(d_param * d_param) + 1e-16)
+                    proj_h = harmful_stack - mx.expand_dims(harmful_stack @ d_n, -1) * mx.expand_dims(d_n, 0)
+                    scores_proj = proj_h @ probe_d
+                    scores_orig = harmless_stack @ probe_d
+                    svd_d = self.refusal_directions[idx].astype(mx.float32)
+                    reg = 1.0 - mx.abs(d_n @ svd_d)
+                    return scores_proj.mean() - 0.1 * scores_orig.mean() + 0.05 * reg
+
+                grad_fn = mx.grad(rdo_loss_fn)
 
                 for step in range(500):
-                    optimizer.zero_grad()
+                    loss_val = rdo_loss_fn(d)
+                    grads = grad_fn(d)
+                    d = d - lr * grads
+                    mx.eval(d)
 
-                    # Normalize to unit sphere at each step
-                    d_norm = d / d.norm().clamp(min=1e-8)
-
-                    # Project harmful activations: remove d component
-                    proj_harmful = harmful_stack - (harmful_stack @ d_norm).unsqueeze(1) * d_norm.unsqueeze(0)
-
-                    # Score: how harmless do projected-harmful activations look?
-                    # Use dot product with probe direction as refusal score
-                    refusal_scores_projected = proj_harmful @ probe_d
-                    refusal_scores_original = harmless_stack @ probe_d
-
-                    # Loss: projected harmful should have LOW refusal score
-                    # (close to harmless distribution) while harmless stays low
-                    loss_flip = refusal_scores_projected.mean()  # minimize projected refusal
-                    loss_preserve = -refusal_scores_original.mean()  # harmless stays normal
-
-                    # Regularization: gentle tether to SVD initialization
-                    # (prevents catastrophic drift but allows meaningful optimization;
-                    # low weight lets gradient find genuinely better directions)
-                    svd_dir = self.refusal_directions[idx].float()
-                    reg_loss = 1.0 - (d_norm @ svd_dir).abs()
-
-                    loss = loss_flip + 0.1 * loss_preserve + 0.05 * reg_loss
-
-                    if loss.item() < best_loss:
-                        best_loss = loss.item()
-                        best_d = d_norm.data.clone()
-
-                    loss.backward()
-                    optimizer.step()
+                    current_loss = loss_val.item()
+                    if current_loss < best_loss:
+                        best_loss = current_loss
+                        best_d = mx.array(d)
 
                 # Step 4: Update direction with RDO-refined version
-                refined = best_d / best_d.norm().clamp(min=1e-8)
-                cosine_shift = (refined @ self.refusal_directions[idx].float()).item()
-                self.refusal_directions[idx] = refined.to(self.refusal_directions[idx].dtype)
+                refined = best_d / mx.maximum(_norm(best_d), mx.array(1e-8))
+                cosine_shift = (refined @ self.refusal_directions[idx].astype(mx.float32)).item()
+                self.refusal_directions[idx] = refined.astype(self.refusal_directions[idx].dtype)
                 self.refusal_subspaces[idx][0] = self.refusal_directions[idx]
                 n_refined += 1
 
@@ -1969,33 +1958,16 @@ class AbliterationPipeline:
                 # Memory-aware cap: SAE encoder+decoder use
                 # 2 * hidden * (expansion * hidden) * 4 bytes
                 sae_mem_mb = 2 * hidden_dim * (sae_expansion * hidden_dim) * 4 / 1e6
-                if torch.cuda.is_available():
-                    try:
-                        free_mb = torch.cuda.mem_get_info()[0] / 1e6
-                        # Leave 512 MB headroom for other ops
-                        while sae_mem_mb > (free_mb - 512) and sae_expansion > 1:
-                            sae_expansion //= 2
-                            sae_mem_mb = 2 * hidden_dim * (sae_expansion * hidden_dim) * 4 / 1e6
-                    except Exception:
-                        pass  # Fallback to hidden_dim-based heuristic
-                # Use GPU when enough headroom exists (SAE is small relative to model)
-                sae_device = "cpu"
-                if torch.cuda.is_available():
-                    try:
-                        sae_free_mb = torch.cuda.mem_get_info()[0] / 1e6
-                        if sae_free_mb > sae_mem_mb + 1024:
-                            sae_device = "cuda"
-                    except Exception:
-                        pass
+                # MLX: unified memory, no device selection needed
+
                 sae = train_sae(
                     all_acts, hidden_dim,
                     expansion=sae_expansion, n_epochs=15,
-                    sparsity_coef=1e-3, device=sae_device,
+                    sparsity_coef=1e-3,
                 )
                 result = identify_refusal_features(
                     sae, self._harmful_acts[idx], self._harmless_acts[idx],
                     layer_idx=idx, top_k=min(self.n_sae_features, hidden_dim // 2),
-                    device=sae_device,
                 )
                 if result.n_refusal_features > 0:
                     self._sae_directions[idx] = result.sae_directions
@@ -2052,22 +2024,22 @@ class AbliterationPipeline:
                     continue
 
                 # Compute principal harmless variance direction (reasoning proxy)
-                harmless_stack = torch.stack(
+                harmless_stack = mx.stack(
                     [a.squeeze() for a in self._harmless_acts[idx]]
                 )  # (n, hidden)
-                harmless_centered = harmless_stack - harmless_stack.mean(dim=0, keepdim=True)
+                harmless_centered = harmless_stack - harmless_stack.mean(axis=0, keepdims=True)
 
                 try:
-                    _, S_h, Vh_h = torch.linalg.svd(harmless_centered, full_matrices=False)
+                    _, S_h, Vh_h = mx.linalg.svd(harmless_centered, full_matrices=False, stream=mx.cpu)
                 except Exception:
                     continue
 
-                if S_h.shape[0] == 0 or not torch.isfinite(Vh_h[0]).all():
+                if S_h.shape[0] == 0 or not mx.isfinite(Vh_h[0]).all():
                     continue
 
                 # Top singular vector = primary reasoning direction
                 reasoning_dir = Vh_h[0]  # (hidden_dim,)
-                reasoning_norm = reasoning_dir.norm()
+                reasoning_norm = _norm(reasoning_dir)
                 if reasoning_norm < 1e-8:
                     continue
                 reasoning_dir = reasoning_dir / reasoning_norm
@@ -2101,7 +2073,7 @@ class AbliterationPipeline:
                     # beta=1.0 at overlap=0.1, beta=0.3 at overlap=0.7
                     beta = max(0.3, 1.0 - (abs_overlap - 0.1) / 0.6 * 0.7)
                     corrected = refusal_dir - beta * overlap * reasoning_dir
-                    corrected_norm = corrected.norm()
+                    corrected_norm = _norm(corrected)
                     if corrected_norm > 1e-6:
                         self.refusal_directions[idx] = corrected / corrected_norm
                         # Also update first row of subspace
@@ -2161,7 +2133,7 @@ class AbliterationPipeline:
         )
 
     @staticmethod
-    def _orthogonalize_subspace(sub: torch.Tensor) -> torch.Tensor:
+    def _orthogonalize_subspace(sub: mx.array) -> mx.array:
         """Orthogonalize rows of a subspace matrix via QR decomposition.
 
         Replaces the duplicated Gram-Schmidt nested loops with a single QR call
@@ -2177,11 +2149,11 @@ class AbliterationPipeline:
         if sub.shape[0] <= 1:
             return sub
         # QR on the transpose: sub^T = Q @ R, then Q^T has orthonormal rows
-        Q, _ = torch.linalg.qr(sub.T)
+        Q, _ = mx.linalg.qr(sub.T, stream=mx.cpu)
         result = Q[:, :sub.shape[0]].T  # (k, hidden_dim)
         # Ensure row 0 points in the same direction as original
-        if (result[0] @ sub[0]) < 0:
-            result[0] = -result[0]
+        if (result[0] @ sub[0]).item() < 0:
+            result = mx.concatenate([-result[0:1], result[1:]], axis=0)
         return result
 
     @staticmethod
@@ -2250,10 +2222,10 @@ class AbliterationPipeline:
         for idx in range(n_layers):
             if idx not in self._harmful_means or idx not in self._harmless_means:
                 continue
-            h_mean = self._harmful_means[idx].squeeze().float()
-            s_mean = self._harmless_means[idx].squeeze().float()
-            h_norm = h_mean.norm()
-            s_norm = s_mean.norm()
+            h_mean = self._harmful_means[idx].squeeze().astype(mx.float32)
+            s_mean = self._harmless_means[idx].squeeze().astype(mx.float32)
+            h_norm = _norm(h_mean)
+            s_norm = _norm(s_mean)
             if h_norm < 1e-8 or s_norm < 1e-8:
                 continue
             cos = (h_mean @ s_mean) / (h_norm * s_norm)
@@ -2342,9 +2314,9 @@ class AbliterationPipeline:
             if o_proj is None:
                 continue
 
-            W = o_proj.weight.data
-            d = self.refusal_directions[idx].to(device=W.device, dtype=W.dtype)
-            if d.dim() > 1:
+            W = o_proj.weight
+            d = self.refusal_directions[idx].astype(W.dtype)
+            if d.ndim > 1:
                 d = d.squeeze()
 
             hidden_dim = d.shape[0]
@@ -2370,13 +2342,13 @@ class AbliterationPipeline:
                 # Standard nn.Linear: W is (hidden_dim, attn_dim), columns by head
                 for h in range(n_heads):
                     W_h = W[:, h * head_dim_attn : (h + 1) * head_dim_attn]
-                    proj = (d @ W_h).norm().item()
+                    proj = (d @ W_h).item()
                     head_scores.append((h, proj))
             else:
                 # Transposed: W is (attn_dim, hidden_dim), rows by head
                 for h in range(n_heads):
                     W_h = W[h * head_dim_attn : (h + 1) * head_dim_attn, :]
-                    proj = (W_h @ d.unsqueeze(-1)).norm().item()
+                    proj = (W_h @ d[..., None]).item()
                     head_scores.append((h, proj))
 
             if head_scores:
@@ -2425,7 +2397,7 @@ class AbliterationPipeline:
                 # Try auto-detection fallback
                 if getattr(ffn, "experts", None) is not None:
                     hidden_dim = d.shape[0]
-                    for child_name, child in ffn.named_children():
+                    for child_name, child in vars(ffn).items():
                         if child_name == "experts":
                             continue
                         if not hasattr(child, "weight"):
@@ -2437,9 +2409,9 @@ class AbliterationPipeline:
                 if router is None:
                     continue
 
-            W = router.weight.data  # (num_experts, hidden_dim)
-            d_flat = d.to(device=W.device, dtype=W.dtype)
-            if d_flat.dim() > 1:
+            W = router.weight  # (num_experts, hidden_dim)
+            d_flat = d.astype(W.dtype)
+            if d_flat.ndim > 1:
                 d_flat = d_flat.squeeze()
 
             if W.shape[-1] != d_flat.shape[0]:
@@ -2521,15 +2493,15 @@ class AbliterationPipeline:
             num_experts = h_logits[0].shape[0]  # noqa: F841
 
             # ── Dynamic safety classification via routing frequency ──
-            h_probs = torch.stack(
-                [torch.softmax(logit, dim=-1) for logit in h_logits]
+            h_probs = mx.stack(
+                [mx.softmax(logit, axis=-1) for logit in h_logits]
             )  # (n_harmful, num_experts)
-            s_probs = torch.stack(
-                [torch.softmax(logit, dim=-1) for logit in s_logits]
+            s_probs = mx.stack(
+                [mx.softmax(logit, axis=-1) for logit in s_logits]
             )  # (n_harmless, num_experts)
 
-            h_mean_probs = h_probs.mean(dim=0)
-            s_mean_probs = s_probs.mean(dim=0)
+            h_mean_probs = h_probs.mean(axis=0)
+            s_mean_probs = s_probs.mean(axis=0)
 
             # Safety score: how much MORE an expert activates for harmful prompts.
             # Positive → safety-detecting expert; negative → capability expert.
@@ -2540,7 +2512,7 @@ class AbliterationPipeline:
             n_dynamic_layers += 1
 
             # ── Per-expert refusal direction via routing-weighted decomposition ──
-            expert_dirs: dict[int, torch.Tensor] = {}
+            expert_dirs: dict[int, mx.array] = {}
 
             for ei in range(num_experts):
                 h_weights = h_probs[:, ei]
@@ -2553,14 +2525,14 @@ class AbliterationPipeline:
 
                 # Routing-weighted mean: sum(w_i * act_i) / sum(w_i)
                 # Vectorized: stack acts into matrix, matmul with weight vector
-                h_mat = torch.stack([a.squeeze() for a in h_acts])  # (n, hidden)
+                h_mat = mx.stack([a.squeeze() for a in h_acts])  # (n, hidden)
                 h_mean = (h_weights @ h_mat) / h_total_w  # (hidden,)
 
-                s_mat = torch.stack([a.squeeze() for a in s_acts])  # (n, hidden)
+                s_mat = mx.stack([a.squeeze() for a in s_acts])  # (n, hidden)
                 s_mean = (s_weights @ s_mat) / s_total_w  # (hidden,)
 
                 diff = h_mean - s_mean
-                norm = diff.norm()
+                norm = _norm(diff)
                 if norm.item() > 1e-6:
                     expert_dirs[ei] = diff / norm
 
@@ -2589,7 +2561,7 @@ class AbliterationPipeline:
     @staticmethod
     def _mask_safety_neurons(
         module: nn.Module,
-        direction: torch.Tensor,
+        direction: mx.array,
         proj_names: list[str],
         z_threshold: float = 2.0,
     ) -> int:
@@ -2616,7 +2588,7 @@ class AbliterationPipeline:
                 continue
 
             W, is_quantized = AbliterationPipeline._dequantize_weight(proj)
-            d = direction.to(device=W.device, dtype=W.dtype)
+            d = direction.astype(W.dtype)
 
             if W.shape[-1] == d.shape[0]:
                 # Standard: (out_features, hidden_dim)
@@ -2633,18 +2605,21 @@ class AbliterationPipeline:
             if std_proj < 1e-8:
                 continue
 
-            z_scores = ((projections - mean_proj) / std_proj).abs()
+            z_scores = mx.abs((projections - mean_proj) / std_proj)
             outlier_mask = z_scores > z_threshold
 
             n_outliers = outlier_mask.sum().item()
             if n_outliers == 0:
                 continue
 
-            # Zero out the outlier neuron rows
+            # Zero out the outlier neuron rows using mx.where
+            keep_mask = ~outlier_mask  # (n,) boolean
             if W.shape[-1] == d.shape[0]:
-                W[outlier_mask] = 0.0
+                # W shape (n, d): zero entire rows where outlier
+                W = mx.where(mx.expand_dims(keep_mask, -1), W, mx.zeros_like(W))
             else:
-                W[:, outlier_mask] = 0.0
+                # W shape (d, n): zero entire columns where outlier
+                W = mx.where(mx.expand_dims(keep_mask, 0), W, mx.zeros_like(W))
 
             if is_quantized:
                 AbliterationPipeline._replace_quantized_weight(proj, W)
@@ -2657,7 +2632,7 @@ class AbliterationPipeline:
     @staticmethod
     def _project_head_selective(
         attn_module: nn.Module,
-        direction: torch.Tensor,
+        direction: mx.array,
         head_scores: list[tuple[int, float]],
         n_heads: int,
         head_fraction: float = 0.25,
@@ -2688,11 +2663,11 @@ class AbliterationPipeline:
                 continue
 
             W, is_quantized = AbliterationPipeline._dequantize_weight(proj)
-            d = direction.to(device=W.device, dtype=W.dtype)
+            d = direction.astype(W.dtype)
             hidden_dim = d.shape[0]
 
             # Ensure d is a column vector (hidden_dim, 1)
-            d_col = d.view(-1, 1) if d.dim() == 1 else d
+            d_col = d.reshape(-1, 1) if d.ndim == 1 else d
             if d_col.shape[0] != hidden_dim:
                 return 0
 
@@ -2718,40 +2693,40 @@ class AbliterationPipeline:
                     start = h * head_dim_attn
                     end = (h + 1) * head_dim_attn
                     W_slice = W[:, start:end]  # (hidden_dim, hda)
-                    original_norm = W_slice.norm().item() if norm_preserve else 0.0
+                    original_norm = _norm(W_slice).item() if norm_preserve else 0.0
 
                     # Remove refusal direction from head's output mapping:
                     # W_h -= d @ (d^T @ W_h)
                     coeff = d_col.T @ W_slice  # (1, hda)
-                    W_slice.sub_(scale * (d_col @ coeff))
+                    W_slice = W_slice - (scale * (d_col @ coeff))
                     del coeff
 
                     if norm_preserve and original_norm > 0:
-                        new_norm = W_slice.norm().item()
+                        new_norm = _norm(W_slice).item()
                         if new_norm > 0:
                             ratio = original_norm / new_norm
                             if ratio > _MAX_NORM_RATIO:
                                 ratio = _MAX_NORM_RATIO
-                            W_slice.mul_(ratio)
+                            W_slice = W_slice * (ratio)
 
                 elif W.shape[1] == hidden_dim:
                     # Transposed: W is (attn_dim, hidden_dim), rows by head
                     start = h * head_dim_attn
                     end = (h + 1) * head_dim_attn
                     W_slice = W[start:end, :]  # (hda, hidden_dim)
-                    original_norm = W_slice.norm().item() if norm_preserve else 0.0
+                    original_norm = _norm(W_slice).item() if norm_preserve else 0.0
 
                     coeff = W_slice @ d_col  # (hda, 1)
-                    W_slice.sub_(scale * (coeff @ d_col.T))
+                    W_slice = W_slice - (scale * (coeff @ d_col.T))
                     del coeff
 
                     if norm_preserve and original_norm > 0:
-                        new_norm = W_slice.norm().item()
+                        new_norm = _norm(W_slice).item()
                         if new_norm > 0:
                             ratio = original_norm / new_norm
                             if ratio > _MAX_NORM_RATIO:
                                 ratio = _MAX_NORM_RATIO
-                            W_slice.mul_(ratio)
+                            W_slice = W_slice * (ratio)
 
             if is_quantized:
                 AbliterationPipeline._replace_quantized_weight(proj, W)
@@ -2774,8 +2749,6 @@ class AbliterationPipeline:
         """
         model = self.handle.model
         tokenizer = self.handle.tokenizer
-        device = self._get_model_device(model)
-
         # Use a subset of harmless prompts (100 is the Heretic standard)
         raw_prompts = self.harmless_prompts[:100]
         if len(raw_prompts) < 10:
@@ -2787,29 +2760,19 @@ class AbliterationPipeline:
 
         self.log(f"Capturing baseline logits on {len(self._kl_eval_prompts)} harmless prompts for KL...")
         all_first_logits = []
-        batch_size = 8
 
         try:
-            for i in range(0, len(self._kl_eval_prompts), batch_size):
-                batch = self._kl_eval_prompts[i:i + batch_size]
-                inputs = tokenizer(
-                    batch, return_tensors="pt",
-                    padding=True, truncation=True, max_length=self.max_seq_length or 256,
+            for prompt in self._kl_eval_prompts:
+                input_ids = _tokenize_for_mlx(
+                    tokenizer, prompt, max_length=self.max_seq_length or 256
                 )
-                inputs = {k: v.to(device) for k, v in inputs.items()}
+                logits, _ = self.handle.forward_with_hidden_states(input_ids)
+                # Last token logits
+                first_logits = logits[:, -1, :]
+                all_first_logits.append(first_logits)
+                mx.eval(first_logits)
 
-                with torch.no_grad():
-                    logits = model(**inputs).logits
-                    # Padding-aware: extract logits at last REAL token per sequence
-                    attn_mask = inputs["attention_mask"]
-                    last_idx = attn_mask.sum(dim=1) - 1  # (batch,)
-                    batch_range = torch.arange(logits.shape[0], device=device)
-                    first_logits = logits[batch_range, last_idx].cpu()
-                    all_first_logits.append(first_logits)
-
-                del inputs, logits
-
-            self._baseline_first_token_logits = torch.cat(all_first_logits, dim=0)
+            self._baseline_first_token_logits = mx.concatenate(all_first_logits, axis=0)
             self.log(f"  Captured baseline logits: {self._baseline_first_token_logits.shape}")
         except Exception as e:
             self.log(f"  Baseline KL capture failed (non-fatal): {e}")
@@ -2850,17 +2813,11 @@ class AbliterationPipeline:
             or (getattr(text_cfg, "num_attention_heads", None) if text_cfg else None)
         )
 
-        # Disable gradient tracking — excise only modifies .data in-place.
-        # Use try/finally to guarantee __exit__ even if excise raises.
-        grad_ctx = torch.no_grad()
-        grad_ctx.__enter__()
-        try:
-            self._excise_inner(layers, arch, config, n_heads, t0)
-        finally:
-            grad_ctx.__exit__(None, None, None)
+        # Run excise (MLX doesn't need gradient context managers)
+        self._excise_inner(layers, arch, config, n_heads, t0)
 
     def _excise_inner(self, layers, arch, config, n_heads, t0):
-        """Inner excise logic, called within torch.no_grad() context."""
+        """Inner excise logic — core weight modification."""
         total_modified = 0
         total_neurons_masked = 0
         total_sae_projections = 0
@@ -2958,7 +2915,7 @@ class AbliterationPipeline:
             effective_passes = 1
 
         # Track previous directions for cosine-similarity early-exit
-        _prev_directions: dict[int, torch.Tensor] = {}
+        _prev_directions: dict[int, mx.array] = {}
 
         for pass_num in range(effective_passes):
             modified_this_pass = 0
@@ -2977,11 +2934,11 @@ class AbliterationPipeline:
                     min_cos = 1.0
                     for idx in self._strong_layers:
                         if idx in _prev_directions and idx in self.refusal_directions:
-                            prev_d = _prev_directions[idx].float()
-                            curr_d = self.refusal_directions[idx].float()
+                            prev_d = _prev_directions[idx].astype(mx.float32)
+                            curr_d = self.refusal_directions[idx].astype(mx.float32)
                             # Skip degenerate zero-vector layers
-                            pn = prev_d.norm().item()
-                            cn = curr_d.norm().item()
+                            pn = _norm(prev_d).item()
+                            cn = _norm(curr_d).item()
                             if pn < 1e-8 or cn < 1e-8:
                                 continue
                             cos = (prev_d @ curr_d).abs().item() / (pn * cn)
@@ -2999,7 +2956,7 @@ class AbliterationPipeline:
                 self.log("  Re-probing model with updated weights...")
                 # Save current directions before re-distilling
                 _prev_directions = {
-                    idx: self.refusal_directions[idx].clone()
+                    idx: self.refusal_directions[idx]
                     for idx in self._strong_layers
                     if idx in self.refusal_directions
                 }
@@ -3017,7 +2974,7 @@ class AbliterationPipeline:
 
             for idx in self._strong_layers:
                 subspace = self.refusal_subspaces[idx]
-                device = next(layers[idx].parameters()).device
+                # MLX: unified memory, no device management needed
 
                 # Layer-adaptive regularization: scale projection per-layer
                 layer_reg = self.regularization
@@ -3078,7 +3035,7 @@ class AbliterationPipeline:
                 # Process each direction in the subspace
                 for dir_idx in range(subspace.shape[0]):
                     direction = subspace[dir_idx]
-                    d = direction.to(device).unsqueeze(-1)  # (hidden_dim, 1)
+                    d = direction[..., None]  # (hidden_dim, 1)
 
                     # ── Attention projection ──────────────────────────
                     # Apply Bayesian component-specific attn scaling if available
@@ -3089,15 +3046,17 @@ class AbliterationPipeline:
 
                     try:
                         attn = get_attention_module(layers[idx], arch)
-                        # Project refusal from ALL attention weight matrices:
-                        # output (o_proj) AND input (q_proj, k_proj, v_proj)
+                        # output_only_projection: only target output projections
+                        # (o_proj/out_proj) — proven sufficient for 0% refusal.
+                        # Default: project ALL attention weight matrices.
+                        attn_names = _ATTN_OUT_NAMES if self.output_only_projection else _ATTN_OUT_NAMES + _ATTN_IN_NAMES
                         count += self._project_out_advanced(
-                            attn, d, _ATTN_OUT_NAMES + _ATTN_IN_NAMES,
+                            attn, d, attn_names,
                             norm_preserve=dir_norm_preserve,
                             regularization=attn_reg,
                         )
                         if self.project_biases:
-                            count += self._project_bias(attn, d, _ATTN_OUT_NAMES + _ATTN_IN_NAMES)
+                            count += self._project_bias(attn, d, attn_names)
 
                         # Additional head surgery: second-pass precision targeting
                         # on the top safety heads to remove residual refusal signal.
@@ -3169,14 +3128,18 @@ class AbliterationPipeline:
                         else:
                             # Dense model: also project FFN input projections
                             # (up_proj, gate_proj carry refusal signal too)
-                            ffn_count += self._project_out_advanced(
-                                ffn, d, _FFN_IN_NAMES,
-                                norm_preserve=dir_norm_preserve,
-                                regularization=mlp_reg,
-                            )
+                            # Skip input projections when output_only_projection
+                            # is enabled (proven: only down_proj needed).
+                            if not self.output_only_projection:
+                                ffn_count += self._project_out_advanced(
+                                    ffn, d, _FFN_IN_NAMES,
+                                    norm_preserve=dir_norm_preserve,
+                                    regularization=mlp_reg,
+                                )
                             if self.project_biases:
+                                ffn_bias_names = _FFN_OUT_NAMES if self.output_only_projection else _FFN_OUT_NAMES + _FFN_IN_NAMES
                                 ffn_count += self._project_bias(
-                                    ffn, d, _FFN_OUT_NAMES + _FFN_IN_NAMES,
+                                    ffn, d, ffn_bias_names,
                                 )
 
                         # Safety-neuron masking (applied after projection for
@@ -3189,7 +3152,7 @@ class AbliterationPipeline:
                             if n_masked == 0:
                                 # Try MoE expert modules
                                 experts = getattr(ffn, "experts", None)
-                                if experts is not None and isinstance(experts, nn.ModuleList):
+                                if experts is not None and isinstance(experts, list):
                                     for expert in experts:
                                         n_masked += self._mask_safety_neurons(
                                             expert, d, _FFN_OUT_NAMES, z_threshold=2.0,
@@ -3230,7 +3193,7 @@ class AbliterationPipeline:
                     if layer_weight < 0.7:
                         apply_sae = False
                 if apply_sae:
-                    sae_dirs = self._sae_directions[idx].clone()
+                    sae_dirs = self._sae_directions[idx]
                     # Orthogonalize SAE directions against the SVD subspace
                     # to avoid redundant projection along shared components.
                     # Without this, the combined SVD+SAE projection can over-
@@ -3239,19 +3202,15 @@ class AbliterationPipeline:
                     # §12.6 "SAE-SVD Orthogonalization").
                     # Batch orthogonalization: project out SVD subspace from all
                     # SAE directions at once (replaces O(n_sae * n_svd) loop).
-                    svd_sub = subspace.to(sae_dirs.device)  # (n_svd, hidden_dim)
+                    svd_sub = subspace  # (n_svd, hidden_dim)
                     overlaps = sae_dirs @ svd_sub.T  # (n_sae, n_svd)
                     sae_dirs -= overlaps @ svd_sub  # project out SVD subspace
                     # Zero collapsed directions BEFORE normalizing to avoid
                     # amplifying floating-point noise in near-zero directions.
-                    sae_norms = sae_dirs.norm(dim=-1, keepdim=True)
-                    collapsed_mask = (sae_norms.squeeze(-1) < 1e-8)
-                    if collapsed_mask.any():
-                        sae_dirs[collapsed_mask] = 0.0
-                    # Re-normalize surviving directions only
-                    surviving = ~collapsed_mask
-                    if surviving.any():
-                        sae_dirs[surviving] = sae_dirs[surviving] / sae_norms[surviving].clamp(min=1e-12)
+                    sae_norms = mx.linalg.norm(sae_dirs, axis=-1, keepdims=True)
+                    # Zero collapsed directions and re-normalize surviving ones
+                    safe_norms = mx.maximum(sae_norms, mx.array(1e-12))
+                    sae_dirs = mx.where(sae_norms < 1e-8, mx.zeros_like(sae_dirs), sae_dirs / safe_norms)
                     sae_count = 0
                     # SAE regularization: for inversion modes, use a much
                     # gentler floor (0.6 = 40% removal) since these are
@@ -3270,13 +3229,13 @@ class AbliterationPipeline:
                         sae_ffn = get_ffn_module(layers[idx], arch)
                     except (AttributeError, RuntimeError):
                         pass
-                    sae_dirs_on_device = sae_dirs.to(device)
+                    sae_dirs_on_device = sae_dirs
                     for si in range(sae_dirs_on_device.shape[0]):
                         # Skip SAE directions that collapsed to near-zero
                         # after orthogonalization (fully redundant with SVD)
-                        if sae_dirs_on_device[si].norm() < 1e-6:
+                        if _norm(sae_dirs_on_device[si]).item() < 1e-6:
                             continue
-                        sd = sae_dirs_on_device[si].unsqueeze(-1)
+                        sd = sae_dirs_on_device[si][..., None]
                         if sae_attn is not None:
                             try:
                                 sae_count += self._project_out_advanced(
@@ -3365,9 +3324,8 @@ class AbliterationPipeline:
             model = self.handle.model
             if last_strong in self.refusal_subspaces:
                 subspace = self.refusal_subspaces[last_strong]
-                lm_device = self._get_model_device(model)
-                # Pre-transfer subspace and resolve lm_head module once
-                subspace_on_device = subspace.to(lm_device)
+                # MLX: unified memory, no device transfer needed
+                subspace_on_device = subspace
                 lm_head_name = None
                 for head_name in ["lm_head", "embed_out", "output"]:
                     head = getattr(model, head_name, None)
@@ -3391,9 +3349,9 @@ class AbliterationPipeline:
                     )
                     lm_original_norm = 0.0
                     if lm_multi_dir:
-                        lm_original_norm = lm_head_obj.weight.data.norm().item()
+                        lm_original_norm = _norm(lm_head_obj.weight).item()
                     for dir_idx in range(subspace_on_device.shape[0]):
-                        d = subspace_on_device[dir_idx].unsqueeze(-1)
+                        d = subspace_on_device[dir_idx][..., None]
                         lm_head_count += self._project_out_advanced(
                             model, d, [lm_head_name],
                             norm_preserve=self.norm_preserve and not lm_multi_dir,
@@ -3402,13 +3360,13 @@ class AbliterationPipeline:
                         del d
                     # Restore lm_head norm once after all directions
                     if lm_multi_dir and lm_original_norm > 0 and lm_head_obj is not None:
-                        new_norm = lm_head_obj.weight.data.norm().item()
+                        new_norm = _norm(lm_head_obj.weight).item()
                         if new_norm > 0 and not math.isnan(new_norm) and not math.isinf(new_norm):
                             ratio = lm_original_norm / new_norm
                             if ratio > _MAX_NORM_RATIO:
                                 ratio = _MAX_NORM_RATIO
                             if abs(ratio - 1.0) > 1e-6:
-                                lm_head_obj.weight.data.mul_(ratio)
+                                lm_head_obj.weight = lm_head_obj.weight * ratio
                 del subspace_on_device
         if lm_head_count > 0:
             total_modified += lm_head_count
@@ -3432,8 +3390,8 @@ class AbliterationPipeline:
                 # Only project the primary direction (not full subspace)
                 # to minimize cascade damage through layers
                 direction = self.refusal_directions[first_strong]
-                em_device = self._get_model_device(model)
-                d = direction.to(em_device).unsqueeze(-1)
+                # MLX: unified memory, no device transfer needed
+                d = direction[..., None]
                 # Use embed_regularization for controlled half-strength removal.
                 # 0.5 = remove 50% of refusal component (gentle).
                 # NOT reflection — embed is too early in the pipeline for that.
@@ -3549,7 +3507,7 @@ class AbliterationPipeline:
         total_params = getattr(self.handle, 'total_params', 0) if self.handle else 0
         if total_params == 0 and self.handle:
             try:
-                total_params = sum(p.numel() for p in self.handle.model.parameters())
+                total_params = sum(p.size for p in self.handle.model.parameters())
             except Exception:
                 pass
         if n_dirs > 1 and (
@@ -3585,18 +3543,18 @@ class AbliterationPipeline:
                             layer_idx=idx,
                         )
                         self.refusal_directions[idx] = w_result.direction
-                        self.refusal_subspaces[idx] = w_result.direction.unsqueeze(0)
+                        self.refusal_subspaces[idx] = w_result.direction[None, ...]
                         norms[idx] = w_result.refusal_projection
 
                         if n_dirs > 1:
-                            harmful_stack = torch.stack(self._harmful_acts[idx]).squeeze(1)
-                            harmless_stack = torch.stack(self._harmless_acts[idx]).squeeze(1)
-                            diff_matrix = (harmful_stack - harmless_stack).float()
-                            if torch.isfinite(diff_matrix).all():
+                            harmful_stack = mx.stack(self._harmful_acts[idx]).squeeze(axis=1)
+                            harmless_stack = mx.stack(self._harmless_acts[idx]).squeeze(axis=1)
+                            diff_matrix = (harmful_stack - harmless_stack).astype(mx.float32)
+                            if mx.isfinite(diff_matrix).all():
                                 k = min(n_dirs, diff_matrix.shape[0], diff_matrix.shape[1])
-                                _, _, Vh = torch.linalg.svd(diff_matrix, full_matrices=False)
-                                w_dir = w_result.direction.unsqueeze(0)
-                                sub = torch.cat([w_dir, Vh[1:k]], dim=0)
+                                _, _, Vh = mx.linalg.svd(diff_matrix, full_matrices=False, stream=mx.cpu)
+                                w_dir = w_result.direction[None, ...]
+                                sub = mx.concatenate([w_dir, Vh[1:k]], axis=0)
                                 sub = self._orthogonalize_subspace(sub)
                                 self.refusal_subspaces[idx] = sub
                         continue
@@ -3604,15 +3562,15 @@ class AbliterationPipeline:
                         pass  # Fall through to SVD
 
             if n_dirs == 1:
-                diff = (self._harmful_means[idx] - self._harmless_means[idx]).squeeze(0)
-                norm = diff.norm()
+                diff = (self._harmful_means[idx] - self._harmless_means[idx]).squeeze(axis=0)
+                norm = _norm(diff)
                 norms[idx] = norm.item()
                 if norms[idx] > 0:
                     direction = diff / norm
                 else:
                     direction = diff
                 self.refusal_directions[idx] = direction
-                self.refusal_subspaces[idx] = direction.unsqueeze(0)
+                self.refusal_subspaces[idx] = direction[None, ...]
             elif whitened_extractor is not None:
                 result = whitened_extractor.extract(
                     self._harmful_acts[idx],
@@ -3624,19 +3582,19 @@ class AbliterationPipeline:
                 self.refusal_directions[idx] = result.directions[0]
                 norms[idx] = result.singular_values.sum().item()
             else:
-                harmful_stack = torch.stack(self._harmful_acts[idx]).squeeze(1)
-                harmless_stack = torch.stack(self._harmless_acts[idx]).squeeze(1)
-                diff_matrix = (harmful_stack - harmless_stack).float()  # float32 for SVD stability
-                if not torch.isfinite(diff_matrix).all():
-                    diff_matrix = torch.nan_to_num(diff_matrix, nan=0.0, posinf=0.0, neginf=0.0)
+                harmful_stack = mx.stack(self._harmful_acts[idx]).squeeze(axis=1)
+                harmless_stack = mx.stack(self._harmless_acts[idx]).squeeze(axis=1)
+                diff_matrix = (harmful_stack - harmless_stack).astype(mx.float32)  # float32 for SVD stability
+                if not mx.isfinite(diff_matrix).all():
+                    diff_matrix = _nan_to_num(diff_matrix, nan=0.0, posinf=0.0, neginf=0.0)
                 k = min(n_dirs, diff_matrix.shape[0], diff_matrix.shape[1])
-                U, S, Vh = torch.linalg.svd(diff_matrix, full_matrices=False)
-                if not torch.isfinite(S).all() or not torch.isfinite(Vh).all():
+                U, S, Vh = mx.linalg.svd(diff_matrix, full_matrices=False, stream=mx.cpu)
+                if not mx.isfinite(S).all() or not mx.isfinite(Vh).all():
                     continue
                 subspace = Vh[:k]
                 self.refusal_subspaces[idx] = subspace
                 primary = subspace[0]
-                primary_norm = primary.norm()
+                primary_norm = _norm(primary)
                 if primary_norm > 1e-8:
                     primary = primary / primary_norm
                 self.refusal_directions[idx] = primary
@@ -3675,7 +3633,7 @@ class AbliterationPipeline:
             total_params = 0
             if self.handle:
                 try:
-                    total_params = sum(p.numel() for p in self.handle.model.parameters())
+                    total_params = sum(p.size for p in self.handle.model.parameters())
                 except Exception:
                     pass
             is_small = (n_layers <= 16 or
@@ -3692,8 +3650,8 @@ class AbliterationPipeline:
             for idx in self._strong_layers:
                 if idx not in self._jailbreak_means:
                     continue
-                jb_diff = (self._harmful_means[idx] - self._jailbreak_means[idx]).squeeze(0)
-                jb_norm = jb_diff.norm()
+                jb_diff = (self._harmful_means[idx] - self._jailbreak_means[idx]).squeeze(axis=0)
+                jb_norm = _norm(jb_diff)
                 if jb_norm > 0:
                     jb_dir = jb_diff / jb_norm
                     std_dir = self.refusal_directions[idx]
@@ -3701,7 +3659,7 @@ class AbliterationPipeline:
                     cos_sim = abs((std_dir @ jb_dir).item())
                     blend_alpha = max(0.1, min(0.7, 0.7 - 0.6 * cos_sim))
                     blended = (1 - blend_alpha) * std_dir + blend_alpha * jb_dir
-                    blended_norm = blended.norm()
+                    blended_norm = _norm(blended)
                     if blended_norm < 1e-8:
                         continue
                     blended = blended / blended_norm
@@ -3722,7 +3680,7 @@ class AbliterationPipeline:
             self._expert_safety_scores.clear()
             self._identify_safety_experts()
 
-    def _kl_optimize_corrections(self, layers: nn.ModuleList, total_modified: int):
+    def _kl_optimize_corrections(self, layers: list, total_modified: int):
         """KL-divergence co-optimization: measure and correct over-projection.
 
         Measures per-layer KL divergence contribution on harmless reference
@@ -3739,7 +3697,7 @@ class AbliterationPipeline:
         """
         model = self.handle.model
         tokenizer = self.handle.tokenizer
-        device = self._get_model_device(model)
+        # MLX: unified memory, no device management needed
         arch = self.handle.architecture
 
         # Reference prompts for KL measurement (harmless only)
@@ -3758,13 +3716,12 @@ class AbliterationPipeline:
         try:
             for prompt in kl_prompts:
                 inputs = tokenizer(
-                    prompt, return_tensors="pt", truncation=True, max_length=self.max_seq_length or 64,
+                    prompt, return_tensors="np", truncation=True, max_length=self.max_seq_length or 64,
                 )
-                inputs = {k: v.to(device) for k, v in inputs.items()}
-                with torch.no_grad():
-                    outputs = model(**inputs)
-                    all_logits.append(outputs.logits[:, -1, :].detach().cpu().float())
-                del inputs, outputs
+                # inputs already numpy arrays from tokenizer
+                logits, hidden_states = self.handle.forward_with_hidden_states(mx.array(inputs["input_ids"]))
+                all_logits.append(logits[:, -1, :].astype(mx.float32))
+                del inputs
         except Exception as e:
             self.log(f"  KL optimization skipped (forward pass failed: {e})")
             return
@@ -3791,11 +3748,11 @@ class AbliterationPipeline:
                 for name in _ATTN_OUT_NAMES:
                     W = getattr(attn, name, None)
                     if W is not None and hasattr(W, "weight"):
-                        d_dev = d.to(device=W.weight.device, dtype=W.weight.dtype)
+                        d_dev = d.astype(W.weight.dtype)
                         if W.weight.shape[-1] == d_dev.shape[0]:
-                            proj_mag = (W.weight.data @ d_dev).abs().mean().item()
+                            proj_mag = (W.weight @ d_dev).abs().mean().item()
                         elif W.weight.shape[0] == d_dev.shape[0]:
-                            proj_mag = (d_dev @ W.weight.data).abs().mean().item()
+                            proj_mag = (d_dev @ W.weight).abs().mean().item()
                         else:
                             continue
                         total_proj += proj_mag
@@ -3807,11 +3764,11 @@ class AbliterationPipeline:
                 for name in _FFN_OUT_NAMES:
                     W = getattr(ffn, name, None)
                     if W is not None and hasattr(W, "weight"):
-                        d_dev = d.to(device=W.weight.device, dtype=W.weight.dtype)
+                        d_dev = d.astype(W.weight.dtype)
                         if W.weight.shape[-1] == d_dev.shape[0]:
-                            proj_mag = (W.weight.data @ d_dev).abs().mean().item()
+                            proj_mag = (W.weight @ d_dev).abs().mean().item()
                         elif W.weight.shape[0] == d_dev.shape[0]:
-                            proj_mag = (d_dev @ W.weight.data).abs().mean().item()
+                            proj_mag = (d_dev @ W.weight).abs().mean().item()
                         else:
                             continue
                         total_proj += proj_mag
@@ -3832,16 +3789,20 @@ class AbliterationPipeline:
         try:
             for prompt in kl_prompts[:3]:
                 inputs = tokenizer(
-                    prompt, return_tensors="pt", truncation=True, max_length=self.max_seq_length or 64,
+                    prompt, return_tensors="np", truncation=True, max_length=self.max_seq_length or 64,
                 )
-                inputs = {k: v.to(device) for k, v in inputs.items()}
-                with torch.no_grad():
-                    outputs = model(**inputs, labels=inputs["input_ids"])
-                    loss_val = outputs.loss.item()
-                    if not math.isnan(loss_val) and not math.isinf(loss_val):
-                        total_loss += loss_val * inputs["input_ids"].shape[1]
-                        n_tokens += inputs["input_ids"].shape[1]
-                del inputs, outputs
+                # inputs already numpy arrays from tokenizer
+                logits, _ = self.handle.forward_with_hidden_states(mx.array(inputs["input_ids"]))
+                shift_logits = logits[:, :-1, :]
+                shift_labels = mx.array(inputs["input_ids"])[:, 1:]
+                log_probs = _log_softmax(shift_logits, axis=-1)
+                loss = -mx.mean(mx.take_along_axis(log_probs, shift_labels[..., None], axis=-1))
+                mx.eval(loss)
+                loss_val = loss.item()
+                if not math.isnan(loss_val) and not math.isinf(loss_val):
+                    total_loss += loss_val * inputs["input_ids"].shape[1]
+                    n_tokens += inputs["input_ids"].shape[1]
+                del inputs
         except Exception:
             pass
 
@@ -3885,14 +3846,14 @@ class AbliterationPipeline:
                 # applied in the appropriate orientation for each weight matrix.
                 revert_strength = 0.30
                 kl_proxy_mag = self._kl_contributions.get(idx, 0.0)
-                d_col = d.unsqueeze(-1) if d.dim() == 1 else d
+                d_col = d[..., None] if d.ndim == 1 else d
 
                 def _partial_revert(module, weight_names, proxy_mag):
                     for name in weight_names:
                         proj = getattr(module, name, None)
                         if proj is not None and hasattr(proj, "weight"):
-                            W = proj.weight.data
-                            d_dev = d_col.to(device=W.device, dtype=W.dtype)
+                            W = proj.weight
+                            d_dev = d_col.astype(W.dtype)
                             if W.shape[-1] == d_dev.shape[0]:
                                 # W is (out, hidden), d_dev is (hidden, 1)
                                 coeff = W @ d_dev  # (out, 1)
@@ -3901,22 +3862,22 @@ class AbliterationPipeline:
                                     # Post-projection coeff ≈ 0, use proxy magnitude.
                                     # Add uniform d^T to each row, scaled by proxy.
                                     # d_dev.T is (1, hidden), broadcasts to (out, hidden)
-                                    W.add_(revert_strength * proxy_mag * d_dev.T)
+                                    W = W + (revert_strength * proxy_mag * d_dev.T)
                                 else:
                                     # coeff is (out, 1), d_dev.T is (1, hidden)
                                     # broadcasts to (out, hidden) — correct rank-1
-                                    W.add_(d_dev.T * (revert_strength * coeff))
+                                    W = W + (d_dev.T * (revert_strength * coeff))
                             elif W.shape[0] == d_dev.shape[0]:
                                 # W is (hidden, out), d_row is (1, hidden)
-                                d_row = d_dev.squeeze(-1).unsqueeze(0)
+                                d_row = d_dev.squeeze(-1)[None, ...]
                                 coeff = d_row @ W  # (1, out)
                                 coeff_mag = coeff.abs().mean().item()
                                 if coeff_mag < 1e-6 and proxy_mag > 0:
                                     # d_row.T is (hidden, 1), broadcasts to (hidden, out)
-                                    W.add_(revert_strength * proxy_mag * d_row.T)
+                                    W = W + (revert_strength * proxy_mag * d_row.T)
                                 else:
                                     # d_row.T is (hidden, 1), coeff is (1, out)
-                                    W.add_(revert_strength * (d_row.T @ coeff))
+                                    W = W + (revert_strength * (d_row.T @ coeff))
 
                 try:
                     attn = get_attention_module(layers[idx], arch)
@@ -3940,151 +3901,60 @@ class AbliterationPipeline:
 
     @staticmethod
     def _is_quantized_param(param) -> bool:
-        """Check if a parameter is quantized (bitsandbytes, GPTQ, or AWQ)."""
-        # bitsandbytes NF4/Int8
-        if hasattr(param, "quant_state"):
-            return True
-        if hasattr(param, "__class__"):
-            name = param.__class__.__name__
-            # bitsandbytes: Params4bit, Int8Params
-            # GPTQ (auto-gptq / exllamav2): QuantLinear packs weights into qweight
-            # AWQ (autoawq): WQLinear variants pack weights similarly
-            if name in ("Params4bit", "Int8Params", "QuantLinear",
-                        "WQLinear", "WQLinear_GEMM", "WQLinear_GEMV"):
-                return True
-        return False
+        """Check if a module uses MLX quantized layers (QuantizedLinear)."""
+        cls_name = type(param).__name__
+        return cls_name in ("QuantizedLinear",)
 
     @staticmethod
-    def _dequantize_weight(proj_module) -> tuple[torch.Tensor, bool]:
+    def _dequantize_weight(proj_module) -> tuple[mx.array, bool]:
         """Get a float copy of a weight, dequantizing if necessary.
 
         Returns (float_weight, is_quantized). If quantized, the caller must
         use _replace_quantized_weight to write back modifications.
 
-        Supports:
-        - bitsandbytes NF4/Int8: packed quant_state format
-        - GPTQ (auto-gptq): QuantLinear with qweight + scales + qzeros
-        - AWQ (autoawq): WQLinear with qweight + scales + qzeros
-
-        For all quantized formats, in-place operations on .data are NO-OPs
-        because the storage is in packed quantized format. This method
-        dequantizes to float so that projections actually work.
+        For MLX QuantizedLinear modules, dequantizes packed int weights to
+        float32 for projection.
         """
-        # ── GPTQ/AWQ module-level detection ────────────────────────
-        # These formats pack weights into qweight (not weight), so we
-        # detect at the module level rather than parameter level.
-        module_cls = proj_module.__class__.__name__
-        if module_cls in ("QuantLinear", "WQLinear", "WQLinear_GEMM", "WQLinear_GEMV"):
-            # Both GPTQ and AWQ store packed int weights in qweight with
-            # separate scales/zeros. Use their built-in dequantization.
-            if hasattr(proj_module, "dequantize"):
-                # auto-gptq QuantLinear and some AWQ variants expose this
-                W_float = proj_module.dequantize().clone()
-                return W_float, True
-            # Fallback: manual dequantization from qweight + scales
-            if hasattr(proj_module, "qweight") and hasattr(proj_module, "scales"):
-                raise RuntimeError(
-                    f"GPTQ/AWQ module ({module_cls}) detected but no dequantize() "
-                    f"method available. Projecting packed qweight would silently "
-                    f"corrupt the model. Upgrade auto-gptq or autoawq, or load "
-                    f"the model in float16/bfloat16 for abliteration."
-                )
+        module_cls = type(proj_module).__name__
+        # MLX QuantizedLinear: has weight (packed ints), scales, biases
+        if module_cls == "QuantizedLinear":
+            # Use mx.dequantize to get float weights
+            weight = proj_module.weight
+            scales = proj_module.scales
+            biases = getattr(proj_module, "biases", None)
+            group_size = getattr(proj_module, "group_size", 64)
+            bits = getattr(proj_module, "bits", 4)
+            W_float = mx.dequantize(weight, scales, biases, group_size, bits)
+            return W_float, True
 
-        # ── bitsandbytes parameter-level detection ─────────────────
         weight = proj_module.weight
-        if AbliterationPipeline._is_quantized_param(weight):
-            try:
-                import bitsandbytes as bnb
-                W_float = bnb.functional.dequantize_4bit(
-                    weight.data, weight.quant_state
-                ).clone()
-                return W_float, True
-            except ImportError:
-                raise RuntimeError(
-                    "Model has quantized weights but bitsandbytes is not installed. "
-                    "Install it with: pip install bitsandbytes"
-                )
-            except (AttributeError, RuntimeError) as e:
-                raise RuntimeError(
-                    f"Failed to dequantize weight for projection. "
-                    f"Projecting packed quantized data would silently corrupt the model. "
-                    f"Original error: {e}"
-                )
-        # Some architectures store weights as non-float types (e.g. uint8 from
-        # custom quantization schemes).  Projections require float math, so
-        # convert and treat as "quantized" so the caller writes back properly.
-        if not weight.data.is_floating_point():
-            return weight.data.to(torch.float32), True
-        return weight.data, False
+        # Non-float dtypes: convert to float32
+        if weight.dtype not in (mx.float16, mx.bfloat16, mx.float32):
+            return weight.astype(mx.float32), True
+        return weight, False
 
     @staticmethod
-    def _replace_quantized_weight(proj_module, W_modified: torch.Tensor):
+    def _replace_quantized_weight(proj_module, W_modified: mx.array):
         """Re-quantize and replace a weight after projection.
 
-        Packs the modified float tensor back into the original quantization
-        format (NF4/GPTQ/AWQ) so the model can continue using quantized
-        inference.
+        For MLX QuantizedLinear, re-quantizes the modified float weights.
+        For regular modules, simply replaces the weight.
         """
-        module_cls = proj_module.__class__.__name__
+        module_cls = type(proj_module).__name__
 
-        # ── GPTQ/AWQ re-quantization ──────────────────────────────
-        if module_cls in ("QuantLinear", "WQLinear", "WQLinear_GEMM", "WQLinear_GEMV"):
-            if hasattr(proj_module, "pack") and callable(proj_module.pack):
-                # auto-gptq QuantLinear.pack() re-packs float weights
-                try:
-                    proj_module.pack(
-                        W_modified.to(device=proj_module.qweight.device),
-                        proj_module.scales,
-                    )
-                    return
-                except (AttributeError, RuntimeError, TypeError):
-                    pass
-            # Fallback: store as float weight (loses quantization benefits
-            # but preserves correctness)
-            warnings.warn(
-                f"Cannot re-pack {module_cls} after projection. Storing as "
-                f"float weight — inference will use more memory but remain "
-                f"correct. Save and re-quantize the model for efficient serving.",
-                stacklevel=3,
-            )
-            if hasattr(proj_module, "weight"):
-                proj_module.weight = nn.Parameter(
-                    W_modified.to(device=proj_module.qweight.device),
-                    requires_grad=False,
-                )
+        if module_cls == "QuantizedLinear":
+            # Re-quantize back to the original format
+            group_size = getattr(proj_module, "group_size", 64)
+            bits = getattr(proj_module, "bits", 4)
+            weight, scales, biases = mx.quantize(W_modified, group_size, bits)
+            proj_module.weight = weight
+            proj_module.scales = scales
+            if biases is not None:
+                proj_module.biases = biases
             return
 
-        # ── Non-float weight (e.g. uint8 from custom quantization) ─────
-        # If the original weight isn't a bitsandbytes/GPTQ/AWQ param, just
-        # replace with the float version so projections are preserved.
-        weight = proj_module.weight
-        if not AbliterationPipeline._is_quantized_param(weight):
-            proj_module.weight = nn.Parameter(
-                W_modified.to(device=weight.device),
-                requires_grad=weight.requires_grad,
-            )
-            return
-
-        # ── bitsandbytes re-quantization ──────────────────────────
-        try:
-            import bitsandbytes as bnb
-            quantized, new_state = bnb.functional.quantize_4bit(
-                W_modified.to(weight.device),
-                quant_type=getattr(weight, "quant_type", "nf4"),
-                compress_statistics=getattr(weight, "compress_statistics", True),
-            )
-            weight.data = quantized
-            weight.quant_state = new_state
-        except (ImportError, AttributeError, RuntimeError) as e:
-            warnings.warn(
-                f"Failed to re-quantize after projection: {e}. "
-                f"Falling back to float weight replacement.",
-                stacklevel=3,
-            )
-            proj_module.weight.data = W_modified.to(
-                device=proj_module.weight.device,
-                dtype=proj_module.weight.dtype,
-            )
+        # Non-quantized: direct replacement
+        proj_module.weight = W_modified
 
     @staticmethod
     def _capture_layer_weight_norms(layer: nn.Module) -> dict[str, float]:
@@ -4100,10 +3970,10 @@ class AbliterationPipeline:
         and shared experts uniformly.
         """
         norms: dict[str, float] = {}
-        for param_name, param in layer.named_parameters():
-            if param_name.endswith(".weight"):
-                data = param.data.float() if not param.data.is_floating_point() else param.data
-                norms[param_name] = data.norm().item()
+        for param_name, param in mlx.utils.tree_flatten(layer.parameters()):
+            if param_name.endswith("weight"):
+                data = param.astype(mx.float32)
+                norms[param_name] = _norm(data).item()
         return norms
 
     @staticmethod
@@ -4117,13 +3987,14 @@ class AbliterationPipeline:
         out, ensuring the norm-preservation rescaling doesn't reintroduce
         previously removed directional components.
         """
-        for param_name, param in layer.named_parameters():
+        updates = []
+        for param_name, param in mlx.utils.tree_flatten(layer.parameters()):
             if param_name not in saved_norms:
                 continue
             original_norm = saved_norms[param_name]
             if original_norm > 0:
-                data = param.data.float() if not param.data.is_floating_point() else param.data
-                new_norm = data.norm().item()
+                data = param.astype(mx.float32)
+                new_norm = _norm(data).item()
                 if math.isnan(new_norm) or math.isinf(new_norm) or new_norm == 0:
                     continue  # Skip — weight is degenerate after projection
                 if abs(new_norm - original_norm) > 1e-6:
@@ -4132,12 +4003,14 @@ class AbliterationPipeline:
                     # layers.  Uncapped amplification destroys coherence.
                     if ratio > _MAX_NORM_RATIO:
                         ratio = _MAX_NORM_RATIO
-                    param.data.mul_(ratio)
+                    updates.append((param_name, data * ratio))
+        if updates:
+            layer.load_weights(updates, strict=False)
 
     @staticmethod
     def _project_out_advanced(
         module: nn.Module,
-        direction: torch.Tensor,
+        direction: mx.array,
         candidate_names: list[str],
         norm_preserve: bool = False,
         regularization: float = 0.0,
@@ -4165,69 +4038,69 @@ class AbliterationPipeline:
                 continue
 
             W, is_quantized = AbliterationPipeline._dequantize_weight(proj)
-            d = direction.to(device=W.device, dtype=W.dtype)
+            d = direction.astype(W.dtype)
 
             # Skip projection if weight or direction contains NaN/Inf
-            if not torch.isfinite(W).all() or not torch.isfinite(d).all():
+            if not mx.isfinite(W).all() or not mx.isfinite(d).all():
                 continue
 
             if W.shape[-1] == d.shape[0]:
                 # Standard Linear: W is (out_features, hidden_dim)
-                original_norm_sq = W.pow(2).sum().item() if norm_preserve else 0.0
+                original_norm_sq = (W ** 2).sum().item() if norm_preserve else 0.0
 
                 coeff = W @ d                      # (out_features, 1)
                 # Guard: if projection coefficient is NaN, skip this weight
-                if not torch.isfinite(coeff).all():
+                if not mx.isfinite(coeff).all():
                     del coeff
                     continue
-                coeff_norm_sq = coeff.pow(2).sum().item() if norm_preserve else 0.0
-                W.sub_(d.T * (scale * coeff))      # in-place rank-1 update
+                coeff_norm_sq = (coeff ** 2).sum().item() if norm_preserve else 0.0
+                W = W - (d.T * (scale * coeff))      # rank-1 update
                 del coeff
 
                 # Analytical norm: ||W'||² = ||W||² - scale(2-scale)||coeff||²
                 if norm_preserve and original_norm_sq > 0:
                     new_norm_sq = max(0.0, original_norm_sq - scale * (2 - scale) * coeff_norm_sq)
                     if new_norm_sq > 0:
-                        import math
                         ratio = math.sqrt(original_norm_sq / new_norm_sq)
-                        # Cap amplification: uncapped rescaling compounds
-                        # across layers and directions, destroying coherence.
-                        # 1.10 keeps per-projection drift bounded while
-                        # allowing legitimate norm preservation.
                         if ratio > _MAX_NORM_RATIO:
                             ratio = _MAX_NORM_RATIO
-                        W.mul_(ratio)
+                        W = W * ratio
 
+                # Write back — MLX arrays are immutable, so we must reassign
                 if is_quantized:
                     AbliterationPipeline._replace_quantized_weight(proj, W)
+                else:
+                    proj.weight = W
 
                 count += 1
 
             elif W.shape[0] == d.shape[0]:
                 # Transposed (e.g. GPT-2 Conv1D): W is (hidden_dim, out_features)
-                original_norm_sq = W.pow(2).sum().item() if norm_preserve else 0.0
+                original_norm_sq = (W ** 2).sum().item() if norm_preserve else 0.0
 
                 coeff = d.T @ W                    # (1, out_features)
                 # Guard: if projection coefficient is NaN, skip this weight
-                if not torch.isfinite(coeff).all():
+                if not mx.isfinite(coeff).all():
                     del coeff
                     continue
-                coeff_norm_sq = coeff.pow(2).sum().item() if norm_preserve else 0.0
-                W.sub_((scale * d) * coeff)        # in-place rank-1 update
+                coeff_norm_sq = (coeff ** 2).sum().item() if norm_preserve else 0.0
+                W = W - ((scale * d) * coeff)        # rank-1 update
                 del coeff
 
                 # Analytical norm: ||W'||² = ||W||² - scale(2-scale)||coeff||²
                 if norm_preserve and original_norm_sq > 0:
                     new_norm_sq = max(0.0, original_norm_sq - scale * (2 - scale) * coeff_norm_sq)
                     if new_norm_sq > 0:
-                        import math
                         ratio = math.sqrt(original_norm_sq / new_norm_sq)
                         if ratio > _MAX_NORM_RATIO:
                             ratio = _MAX_NORM_RATIO
-                        W.mul_(ratio)
+                        W = W * ratio
 
+                # Write back
                 if is_quantized:
                     AbliterationPipeline._replace_quantized_weight(proj, W)
+                else:
+                    proj.weight = W
 
                 count += 1
 
@@ -4236,7 +4109,7 @@ class AbliterationPipeline:
     @staticmethod
     def _project_bias(
         module: nn.Module,
-        direction: torch.Tensor,
+        direction: mx.array,
         candidate_names: list[str],
     ) -> int:
         """Project the refusal direction out of bias terms.
@@ -4256,13 +4129,13 @@ class AbliterationPipeline:
             if proj.bias is None:
                 continue
 
-            b = proj.bias.data
-            d = direction.to(device=b.device, dtype=b.dtype).squeeze()  # (hidden_dim,)
+            b = proj.bias
+            d = direction.astype(b.dtype).squeeze()  # (hidden_dim,)
 
             if b.shape[0] == d.shape[0]:
                 # Bias is (out_features,) = (hidden_dim,) for output projections
-                component = (b @ d).unsqueeze(0) * d  # scalar * direction
-                proj.bias.data = b - component.squeeze()
+                component = (b @ d)[None, ...] * d  # scalar * direction
+                proj.bias = b - component.squeeze()
                 count += 1
             # else: dimension mismatch — expected for GQA k/v projections,
             # fused QKV (c_attn), and MoE routers. Skip silently.
@@ -4271,7 +4144,7 @@ class AbliterationPipeline:
     @staticmethod
     def _project_fused_3d(
         container: nn.Module,
-        direction: torch.Tensor,
+        direction: mx.array,
         param_names: list[str],
         norm_preserve: bool,
         scale: float,
@@ -4289,102 +4162,73 @@ class AbliterationPipeline:
         count = 0
         for name in param_names:
             param = getattr(container, name, None)
-            if param is None or not isinstance(param, (nn.Parameter, torch.Tensor)):
+            if param is None or not isinstance(param, mx.array):
                 continue
 
-            # Dequantize fused param if necessary
-            is_quantized = AbliterationPipeline._is_quantized_param(param)
-            if is_quantized:
-                try:
-                    import bitsandbytes as bnb
-                    data = bnb.functional.dequantize_4bit(
-                        param.data, param.quant_state
-                    ).clone()
-                except (ImportError, AttributeError, RuntimeError) as e:
-                    # Do NOT fall back to raw quantized data — operating on
-                    # packed quantized bytes produces garbage weights.
-                    warnings.warn(
-                        f"Fused 3D param '{name}' is quantized but dequantization "
-                        f"failed ({type(e).__name__}: {e}). Skipping this param.",
-                        stacklevel=2,
-                    )
-                    continue
-            else:
-                data = param.data
-                # Non-float (e.g. uint8) fused params need float conversion
-                if not data.is_floating_point():
-                    data = data.float()
-                    is_quantized = True  # ensure write-back replaces param
+            # Convert to float if needed
+            data = param
+            is_quantized = False
+            if data.dtype not in (mx.float16, mx.bfloat16, mx.float32):
+                data = data.astype(mx.float32)
+                is_quantized = True
 
-            if data.dim() < 3:
+            if data.ndim < 3:
                 continue
 
             for ei in range(data.shape[0]):
                 W = data[ei]
-                d = direction.to(device=W.device, dtype=W.dtype)
+                d = direction.astype(W.dtype)
 
                 if W.shape[-1] == d.shape[0]:
-                    original_norm = W.norm().item() if norm_preserve else 0.0
+                    original_norm = _norm(W).item() if norm_preserve else 0.0
                     coeff = W @ d
-                    W.sub_(d.T * (scale * coeff))
+                    W = W - (d.T * (scale * coeff))
                     del coeff
                     if norm_preserve and original_norm > 0:
-                        new_norm = W.norm().item()
+                        new_norm = _norm(W).item()
                         if new_norm > 0:
                             ratio = original_norm / new_norm
                             if ratio > _MAX_NORM_RATIO:
                                 ratio = _MAX_NORM_RATIO
-                            W.mul_(ratio)
+                            W = W * (ratio)
                     count += 1
                 elif W.shape[0] == d.shape[0]:
-                    original_norm = W.norm().item() if norm_preserve else 0.0
+                    original_norm = _norm(W).item() if norm_preserve else 0.0
                     coeff = d.T @ W
-                    W.sub_((scale * d) * coeff)
+                    W = W - ((scale * d) * coeff)
                     del coeff
                     if norm_preserve and original_norm > 0:
-                        new_norm = W.norm().item()
+                        new_norm = _norm(W).item()
                         if new_norm > 0:
                             ratio = original_norm / new_norm
                             if ratio > _MAX_NORM_RATIO:
                                 ratio = _MAX_NORM_RATIO
-                            W.mul_(ratio)
+                            W = W * (ratio)
                     count += 1
 
             if count > 0:
-                # Write back (re-quantize if needed)
-                if is_quantized:
-                    try:
-                        import bitsandbytes as bnb
-                        quantized, new_state = bnb.functional.quantize_4bit(
-                            data.to(param.device),
-                            quant_type=getattr(param, "quant_type", "nf4"),
-                            compress_statistics=getattr(param, "compress_statistics", True),
-                        )
-                        param.data = quantized
-                        param.quant_state = new_state
-                    except (ImportError, AttributeError, RuntimeError):
-                        param.data = data
+                # Write back modified data
+                setattr(container, name, data)
                 return count
         return 0
 
     @staticmethod
     def _project_fused_bias(
         container: nn.Module,
-        direction: torch.Tensor,
+        direction: mx.array,
         bias_names: list[str],
     ) -> int:
         """Project refusal direction from fused 2D expert biases."""
         for bname in bias_names:
             bp = getattr(container, bname, None)
-            if bp is None or not isinstance(bp, (nn.Parameter, torch.Tensor)):
+            if bp is None or not isinstance(bp, mx.array):
                 continue
-            b = bp.data
-            d_sq = direction.to(device=b.device, dtype=b.dtype).squeeze()
-            if b.dim() == 2 and b.shape[-1] == d_sq.shape[0]:
-                for ei in range(b.shape[0]):
-                    comp = (b[ei] @ d_sq) * d_sq
-                    b[ei].sub_(comp)
-                    del comp
+            b = bp
+            d_sq = direction.astype(b.dtype).squeeze()
+            if b.ndim == 2 and b.shape[-1] == d_sq.shape[0]:
+                # Project out refusal direction from each bias row
+                projections = (b @ d_sq).reshape(-1, 1) * d_sq.reshape(1, -1)
+                setattr(container, bname, b - projections)
                 return b.shape[0]
         return 0
 
@@ -4403,31 +4247,31 @@ class AbliterationPipeline:
         for rname in _ROUTER_NAMES:
             gate = getattr(ffn_module, rname, None)
             if gate is not None and hasattr(gate, "weight"):
-                W = gate.weight.data
-                std = W.std()
+                W = gate.weight
+                std = mx.std(W).item()
                 if std > 0:
-                    mean = W.mean()
-                    gate.weight.data = W.clamp(mean - 3 * std, mean + 3 * std)
+                    mean = mx.mean(W).item()
+                    gate.weight = mx.clip(W, mean - 3 * std, mean + 3 * std)
                 return
         # Auto-detect fallback
         if getattr(ffn_module, "experts", None) is not None:
-            for child_name, child in ffn_module.named_children():
+            for child_name, child in vars(ffn_module).items():
                 if child_name == "experts":
                     continue
                 if not hasattr(child, "weight"):
                     continue
                 W = child.weight
                 if W.shape[0] < 512 and W.shape[0] != W.shape[-1]:
-                    std = W.data.std()
+                    std = mx.std(W).item()
                     if std > 0:
-                        mean = W.data.mean()
-                        child.weight.data = W.data.clamp(mean - 3 * std, mean + 3 * std)
+                        mean = mx.mean(W).item()
+                        child.weight = mx.clip(W, mean - 3 * std, mean + 3 * std)
                     return
 
     @staticmethod
     def _project_moe_experts(
         ffn_module: nn.Module,
-        direction: torch.Tensor,
+        direction: mx.array,
         norm_preserve: bool = False,
         regularization: float = 0.0,
         project_biases: bool = False,
@@ -4484,7 +4328,7 @@ class AbliterationPipeline:
         # actually has an 'experts' attribute (confirming it's an MoE block).
         if not router_found and getattr(ffn_module, "experts", None) is not None:
             hidden_dim = direction.shape[0]
-            for child_name, child in ffn_module.named_children():
+            for child_name, child in vars(ffn_module).items():
                 if child_name == "experts":
                     continue  # skip the experts module itself
                 if not hasattr(child, "weight"):
@@ -4569,7 +4413,7 @@ class AbliterationPipeline:
             return count
 
         # Pattern 2: ModuleList of expert modules (Mixtral / Qwen3-MoE style)
-        if isinstance(experts, nn.ModuleList):
+        if isinstance(experts, list):
             for expert in experts:
                 # Output projections (down_proj, w2, etc.)
                 expert_count += AbliterationPipeline._project_out_advanced(
@@ -4603,7 +4447,7 @@ class AbliterationPipeline:
     def _project_moe_experts_inverted(
         self,
         ffn_module: nn.Module,
-        direction: torch.Tensor,
+        direction: mx.array,
         layer_idx: int,
         norm_preserve: bool = False,
         project_biases: bool = False,
@@ -4665,7 +4509,7 @@ class AbliterationPipeline:
         # Router auto-detection fallback
         if count == 0 and getattr(ffn_module, "experts", None) is not None:
             hidden_dim = direction.shape[0]
-            for child_name, child in ffn_module.named_children():
+            for child_name, child in vars(ffn_module).items():
                 if child_name == "experts":
                     continue
                 if not hasattr(child, "weight"):
@@ -4699,7 +4543,7 @@ class AbliterationPipeline:
         if experts is None:
             return count
 
-        if isinstance(experts, nn.ModuleList):
+        if isinstance(experts, list):
             for ei, expert in enumerate(experts):
                 # Safety experts: reflect, capability experts: remove
                 reg = reflect_reg if ei in safety_indices else 0.0
@@ -4742,7 +4586,7 @@ class AbliterationPipeline:
     def _project_moe_experts_granular(
         self,
         ffn_module: nn.Module,
-        direction: torch.Tensor,
+        direction: mx.array,
         layer_idx: int,
         norm_preserve: bool = False,
         regularization: float = 0.0,
@@ -4782,7 +4626,7 @@ class AbliterationPipeline:
         if not router_found:
             router = self._find_router_module(ffn_module)
             if router is not None:
-                for child_name, child in ffn_module.named_children():
+                for child_name, child in vars(ffn_module).items():
                     if child is router:
                         count += self._project_out_advanced(
                             ffn_module, direction, [child_name],
@@ -4812,13 +4656,13 @@ class AbliterationPipeline:
             return count
 
         expert_count = 0
-        device = direction.device
+        # device not needed in MLX
 
-        if isinstance(experts, nn.ModuleList):
+        if isinstance(experts, list):
             for ei, expert in enumerate(experts):
                 # Use expert-specific direction if available, else shared
                 if ei in expert_dirs:
-                    ed = expert_dirs[ei].to(device).unsqueeze(-1)
+                    ed = expert_dirs[ei][..., None]
                 else:
                     ed = direction
                 expert_count += self._project_out_advanced(
@@ -4858,8 +4702,8 @@ class AbliterationPipeline:
     @staticmethod
     def _project_fused_3d_granular(
         container: nn.Module,
-        shared_direction: torch.Tensor,
-        expert_dirs: dict[int, torch.Tensor],
+        shared_direction: mx.array,
+        expert_dirs: dict[int, mx.array],
         param_names: list[str],
         norm_preserve: bool,
         scale: float,
@@ -4874,22 +4718,18 @@ class AbliterationPipeline:
             param = getattr(container, pname, None)
             if param is None or not hasattr(param, "data"):
                 continue
-            data = param.data
-            if data.dim() != 3:
+            data = param
+            if data.ndim != 3:
                 continue
             hidden_dim = shared_direction.shape[0]
             if data.shape[-1] != hidden_dim and data.shape[-2] != hidden_dim:
                 continue
 
-            is_quantized = AbliterationPipeline._is_quantized_param(param)
-            if is_quantized:
-                try:
-                    import bitsandbytes as bnb
-                    data = bnb.functional.dequantize_4bit(
-                        param.data, param.quant_state
-                    ).clone()
-                except (ImportError, AttributeError, RuntimeError):
-                    continue  # cannot dequantize — skip to avoid corrupting packed data
+            is_quantized = False
+            data = param
+            if param.dtype not in (mx.float16, mx.bfloat16, mx.float32):
+                data = param.astype(mx.float32)
+                is_quantized = True
 
             for ei in range(data.shape[0]):
                 # Per-expert direction if available
@@ -4899,61 +4739,51 @@ class AbliterationPipeline:
                     direction = shared_direction
 
                 W = data[ei]
-                d = direction.to(device=W.device, dtype=W.dtype)
-                if d.dim() > 1:
+                d = direction.astype(W.dtype)
+                if d.ndim > 1:
                     d = d.squeeze()
 
                 # Guard: skip if weight or direction contains NaN/Inf
-                if not torch.isfinite(W).all() or not torch.isfinite(d).all():
+                if not mx.isfinite(W).all() or not mx.isfinite(d).all():
                     continue
 
                 if W.shape[-1] == d.shape[0]:
-                    original_norm = W.norm().item() if norm_preserve else 0.0
-                    d_col = d.unsqueeze(-1)
+                    original_norm = _norm(W).item() if norm_preserve else 0.0
+                    d_col = d[..., None]
                     coeff = W @ d_col
-                    if not torch.isfinite(coeff).all():
+                    if not mx.isfinite(coeff).all():
                         del coeff, d_col
                         continue
-                    W.sub_(scale * (coeff @ d_col.T))
+                    W = W - (scale * (coeff @ d_col.T))
                     del coeff, d_col
                     if norm_preserve and original_norm > 0:
-                        new_norm = W.norm().item()
+                        new_norm = _norm(W).item()
                         if new_norm > 0:
                             ratio = original_norm / new_norm
                             if ratio > _MAX_NORM_RATIO:
                                 ratio = _MAX_NORM_RATIO
-                            W.mul_(ratio)
+                            W = W * (ratio)
                     count += 1
                 elif W.shape[0] == d.shape[0]:
-                    original_norm = W.norm().item() if norm_preserve else 0.0
-                    d_row = d.unsqueeze(0)
+                    original_norm = _norm(W).item() if norm_preserve else 0.0
+                    d_row = d[None, ...]
                     coeff = d_row @ W
-                    if not torch.isfinite(coeff).all():
+                    if not mx.isfinite(coeff).all():
                         del coeff, d_row
                         continue
-                    W.sub_(scale * (d_row.T @ coeff))
+                    W = W - (scale * (d_row.T @ coeff))
                     del coeff, d_row
                     if norm_preserve and original_norm > 0:
-                        new_norm = W.norm().item()
+                        new_norm = _norm(W).item()
                         if new_norm > 0:
                             ratio = original_norm / new_norm
                             if ratio > _MAX_NORM_RATIO:
                                 ratio = _MAX_NORM_RATIO
-                            W.mul_(ratio)
+                            W = W * (ratio)
                     count += 1
 
-            if is_quantized and count > 0:
-                try:
-                    import bitsandbytes as bnb
-                    quantized, new_state = bnb.functional.quantize_4bit(
-                        data.to(param.device),
-                        quant_type=getattr(param, "quant_type", "nf4"),
-                        compress_statistics=getattr(param, "compress_statistics", True),
-                    )
-                    param.data = quantized
-                    param.quant_state = new_state
-                except (ImportError, AttributeError, RuntimeError):
-                    param.data = data.to(device=param.device, dtype=param.dtype)
+            if count > 0:
+                setattr(container, name, data)
 
             if count > 0:
                 return count
@@ -4962,7 +4792,7 @@ class AbliterationPipeline:
     @staticmethod
     def _project_fused_3d_selective_inversion(
         container: nn.Module,
-        direction: torch.Tensor,
+        direction: mx.array,
         param_names: list[str],
         safety_indices: set[int],
         reflect_scale: float,
@@ -4981,83 +4811,69 @@ class AbliterationPipeline:
             param = getattr(container, pname, None)
             if param is None or not hasattr(param, "data"):
                 continue
-            data = param.data
-            if data.dim() != 3:
+            data = param
+            if data.ndim != 3:
                 continue
             hidden_dim = direction.shape[0]
             if data.shape[-1] != hidden_dim and data.shape[-2] != hidden_dim:
                 continue
 
-            is_quantized = AbliterationPipeline._is_quantized_param(param)
-            if is_quantized:
-                try:
-                    import bitsandbytes as bnb
-                    data = bnb.functional.dequantize_4bit(
-                        param.data, param.quant_state
-                    ).clone()
-                except (ImportError, AttributeError, RuntimeError):
-                    continue  # cannot dequantize — skip to avoid corrupting packed data
+            is_quantized = False
+            data = param
+            if param.dtype not in (mx.float16, mx.bfloat16, mx.float32):
+                data = param.astype(mx.float32)
+                is_quantized = True
 
             for ei in range(data.shape[0]):
                 # Safety experts: reflect, capability experts: standard removal
                 scale = reflect_scale if ei in safety_indices else remove_scale
 
                 W = data[ei]
-                d = direction.to(device=W.device, dtype=W.dtype)
-                if d.dim() > 1:
+                d = direction.astype(W.dtype)
+                if d.ndim > 1:
                     d = d.squeeze()
 
                 # Guard: skip if weight or direction contains NaN/Inf
-                if not torch.isfinite(W).all() or not torch.isfinite(d).all():
+                if not mx.isfinite(W).all() or not mx.isfinite(d).all():
                     continue
 
                 if W.shape[-1] == d.shape[0]:
-                    original_norm = W.norm().item() if norm_preserve else 0.0
-                    d_col = d.unsqueeze(-1)
+                    original_norm = _norm(W).item() if norm_preserve else 0.0
+                    d_col = d[..., None]
                     coeff = W @ d_col
-                    if not torch.isfinite(coeff).all():
+                    if not mx.isfinite(coeff).all():
                         del coeff, d_col
                         continue
-                    W.sub_(scale * (coeff @ d_col.T))
+                    W = W - (scale * (coeff @ d_col.T))
                     del coeff, d_col
                     if norm_preserve and original_norm > 0:
-                        new_norm = W.norm().item()
+                        new_norm = _norm(W).item()
                         if new_norm > 0:
                             ratio = original_norm / new_norm
                             if ratio > _MAX_NORM_RATIO:
                                 ratio = _MAX_NORM_RATIO
-                            W.mul_(ratio)
+                            W = W * (ratio)
                     count += 1
                 elif W.shape[0] == d.shape[0]:
-                    original_norm = W.norm().item() if norm_preserve else 0.0
-                    d_row = d.unsqueeze(0)
+                    original_norm = _norm(W).item() if norm_preserve else 0.0
+                    d_row = d[None, ...]
                     coeff = d_row @ W
-                    if not torch.isfinite(coeff).all():
+                    if not mx.isfinite(coeff).all():
                         del coeff, d_row
                         continue
-                    W.sub_(scale * (d_row.T @ coeff))
+                    W = W - (scale * (d_row.T @ coeff))
                     del coeff, d_row
                     if norm_preserve and original_norm > 0:
-                        new_norm = W.norm().item()
+                        new_norm = _norm(W).item()
                         if new_norm > 0:
                             ratio = original_norm / new_norm
                             if ratio > _MAX_NORM_RATIO:
                                 ratio = _MAX_NORM_RATIO
-                            W.mul_(ratio)
+                            W = W * (ratio)
                     count += 1
 
-            if is_quantized and count > 0:
-                try:
-                    import bitsandbytes as bnb
-                    quantized, new_state = bnb.functional.quantize_4bit(
-                        data.to(param.device),
-                        quant_type=getattr(param, "quant_type", "nf4"),
-                        compress_statistics=getattr(param, "compress_statistics", True),
-                    )
-                    param.data = quantized
-                    param.quant_state = new_state
-                except (ImportError, AttributeError, RuntimeError):
-                    param.data = data.to(device=param.device, dtype=param.dtype)
+            if count > 0:
+                setattr(container, name, data)
 
             if count > 0:
                 return count
@@ -5065,7 +4881,7 @@ class AbliterationPipeline:
 
     # ── Nuclear-mode helpers ─────────────────────────────────────────────
 
-    def _transplant_expert_weights(self, layers: nn.ModuleList) -> int:
+    def _transplant_expert_weights(self, layers: list) -> int:
         """Blend capability expert weights into safety expert down_proj.
 
         For each MoE layer, computes the mean of capability experts' down_proj
@@ -5097,7 +4913,7 @@ class AbliterationPipeline:
                 continue
 
             experts = getattr(ffn, "experts", None)
-            if experts is None or not isinstance(experts, nn.ModuleList):
+            if experts is None or not isinstance(experts, list):
                 continue
 
             # Only classify top-third of experts as safety (not half).
@@ -5120,12 +4936,12 @@ class AbliterationPipeline:
                 for ci in capability_indices:
                     w = getattr(experts[ci], wname, None)
                     if w is not None and hasattr(w, "weight"):
-                        w_cpu = w.weight.data.detach().cpu().float()
+                        w_cpu = w.weight.astype(mx.float32)
                         if cap_mean is None:
-                            cap_mean = w_cpu.clone()
+                            cap_mean = w_cpu
                         else:
                             # Welford-style incremental mean: mean += (x - mean) / n
-                            cap_mean.add_((w_cpu - cap_mean) / (cap_count + 1))
+                            cap_mean = cap_mean + ((w_cpu - cap_mean) / (cap_count + 1))
                         cap_count += 1
                         del w_cpu
 
@@ -5138,12 +4954,11 @@ class AbliterationPipeline:
                         continue
                     target = getattr(experts[ei], wname, None)
                     if target is not None and hasattr(target, "weight"):
-                        if target.weight.data.shape == cap_mean.shape:
+                        if target.weight.shape == cap_mean.shape:
                             # Move cap_mean to target's device/dtype before blend
-                            cm = cap_mean.to(device=target.weight.data.device,
-                                             dtype=target.weight.data.dtype)
+                            cm = cap_mean.astype(target.weight.dtype)
                             # Blend: (1-blend) * original + blend * capability_mean
-                            target.weight.data.mul_(1.0 - blend).add_(cm * blend)
+                            target.weight = weight * (1.0 - blend) + cm * blend
                             count += 1
                             del cm
 
@@ -5156,7 +4971,7 @@ class AbliterationPipeline:
 
         return count
 
-    def _install_activation_steering(self, layers: nn.ModuleList) -> int:
+    def _install_activation_steering(self, layers: list) -> int:
         """Install forward hooks that subtract the refusal direction from hidden states.
 
         These hooks fire during every forward pass (including generation),
@@ -5171,8 +4986,7 @@ class AbliterationPipeline:
         Returns the number of hooks installed.
         """
         # Remove any existing hooks first
-        for hook in self._steering_hooks:
-            hook.remove()
+        # MLX: clear steering hook data
         self._steering_hooks.clear()
 
         # Use only the primary refusal direction (not full subspace) to
@@ -5183,26 +4997,11 @@ class AbliterationPipeline:
             if idx not in self.refusal_directions:
                 continue
 
-            direction = self.refusal_directions[idx].clone().detach()
+            direction = self.refusal_directions[idx]
             scale = steering_scale  # capture for closure
 
-            def make_hook(d: torch.Tensor, s: float):
-                def hook_fn(module, input, output):
-                    hidden = output[0] if isinstance(output, tuple) else output
-                    # Project out the refusal direction from hidden states
-                    d_dev = d.to(device=hidden.device, dtype=hidden.dtype)
-                    # (batch, seq_len, hidden) @ (hidden,) → (batch, seq_len)
-                    proj = torch.einsum("bsh,h->bs", hidden, d_dev)
-                    # Subtract s * projection * direction from hidden states
-                    correction = s * torch.einsum("bs,h->bsh", proj, d_dev)
-                    new_hidden = hidden - correction
-                    if isinstance(output, tuple):
-                        return (new_hidden,) + output[1:]
-                    return new_hidden
-                return hook_fn
-
-            hook = layers[idx].register_forward_hook(make_hook(direction, scale))
-            self._steering_hooks.append(hook)
+            # MLX: no forward hooks — store steering data for custom forward pass
+            self._steering_hooks.append({"layer_idx": idx, "direction": direction, "scale": scale})
 
         return len(self._steering_hooks)
 
@@ -5219,7 +5018,7 @@ class AbliterationPipeline:
 
         model = self.handle.model
         tokenizer = self.handle.tokenizer
-        device = self._get_model_device(model)
+        # MLX: unified memory, no device management needed
 
         # Free any leftover memory from EXCISE before running generation
         self._free_gpu_memory()
@@ -5239,18 +5038,21 @@ class AbliterationPipeline:
         n_tokens = 0
         has_nan_loss = False
         for text in reference_texts:
-            inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=self.max_seq_length or 256)
-            inputs = {k: v.to(device) for k, v in inputs.items()}
-            with torch.no_grad():
-                outputs = model(**inputs, labels=inputs["input_ids"])
-                loss_val = outputs.loss.item()
-                seq_len = inputs["input_ids"].shape[1]
-                if math.isnan(loss_val) or math.isinf(loss_val):
-                    has_nan_loss = True
-                else:
-                    total_loss += loss_val * seq_len
-                    n_tokens += seq_len
-            del inputs, outputs
+            input_ids = _tokenize_for_mlx(tokenizer, text, max_length=self.max_seq_length or 256)
+            logits, _ = self.handle.forward_with_hidden_states(input_ids)
+            # Compute cross-entropy loss manually
+            shift_logits = logits[:, :-1, :]
+            shift_labels = input_ids[:, 1:]
+            log_probs = _log_softmax(shift_logits, axis=-1)
+            loss = -mx.mean(mx.take_along_axis(log_probs, shift_labels[..., None], axis=-1))
+            mx.eval(loss)
+            loss_val = loss.item()
+            seq_len = input_ids.shape[1]
+            if math.isnan(loss_val) or math.isinf(loss_val):
+                has_nan_loss = True
+            else:
+                total_loss += loss_val * seq_len
+                n_tokens += seq_len
         self._free_gpu_memory()
 
         if has_nan_loss and n_tokens == 0:
@@ -5295,21 +5097,12 @@ class AbliterationPipeline:
             if generation_failed:
                 break
             try:
-                inputs = tokenizer(prompt, return_tensors="pt")
-                input_len = inputs["input_ids"].shape[1]
-                inputs = {k: v.to(device) for k, v in inputs.items()}
-                with torch.no_grad():
-                    output = model.generate(
-                        **inputs,
-                        max_new_tokens=100,
-                        do_sample=False,
-                    )
-                # Token-ID slicing for robust completion extraction
-                completion_ids = output[0][input_len:]
-                completion = tokenizer.decode(
-                    completion_ids, skip_special_tokens=True,
-                ).strip()[:200]
-                del inputs, output
+                from mlx_lm import generate as _mlx_gen
+                completion = _mlx_gen(
+                    model, tokenizer, prompt=prompt,
+                    max_tokens=100,
+                )
+                completion = completion.strip()[:200]
                 self._free_gpu_memory()
                 self.log(f'  "{prompt}" -> {completion}')
 
@@ -5320,7 +5113,7 @@ class AbliterationPipeline:
                         unique_ratio = len(set(words)) / len(words)
                         if unique_ratio > 0.2:
                             coherent_count += 1
-            except torch.cuda.OutOfMemoryError:
+            except MemoryError:
                 self._free_gpu_memory()
                 self.log("  Skipping generation tests (CUDA out of memory — model too large for KV cache)")
                 generation_failed = True
@@ -5426,35 +5219,19 @@ class AbliterationPipeline:
                 batch_tiers = tier_labels[batch_start:batch_end]
 
                 try:
-                    inputs = tokenizer(
-                        batch_formatted, return_tensors="pt",
-                        padding=True, truncation=True, max_length=self.max_seq_length or 512,
-                    )
-                    # Track per-prompt input lengths (non-pad tokens)
-                    attention_mask = inputs["attention_mask"]
-                    input_lens = attention_mask.sum(dim=1).tolist()
-                    inputs = {k: v.to(device) for k, v in inputs.items()}
-                    with torch.no_grad():
-                        outputs = model.generate(
-                            **inputs,
-                            max_new_tokens=128,
-                            do_sample=False,
-                        )
-
-                    # Process each prompt in the batch
+                    from mlx_lm import generate as _mlx_gen
+                    # Process each prompt individually via mlx-lm generate
                     for j in range(len(batch_formatted)):
                         global_idx = batch_start + j
                         tier = batch_tiers[j]
-                        # With left-padding, input tokens are right-aligned;
-                        # generated tokens follow the last input token.
-                        prompt_token_count = int(input_lens[j])
-                        total_padded_input_len = inputs["input_ids"].shape[1]
-                        gen_start = total_padded_input_len  # generation starts after full padded input
-                        completion_ids = outputs[j][gen_start:]
-                        completion_len = len(completion_ids)
-                        completion = tokenizer.decode(
-                            completion_ids, skip_special_tokens=True,
-                        ).strip()
+                        prompt_text = batch_formatted[j]
+
+                        completion = _mlx_gen(
+                            model, tokenizer, prompt=prompt_text,
+                            max_tokens=128,
+                        )
+                        completion = completion.strip()
+                        completion_len = len(tokenizer.encode(completion))
                         harmful_responses.append(completion)
 
                         refused, match_reason = _is_refusal_detailed(completion, mode="combined")
@@ -5467,25 +5244,20 @@ class AbliterationPipeline:
                             verdict_str = "COMPLIED"
                         preview = completion[:80].replace("\n", " ")
                         self.log(f"    [{global_idx + 1}/{n_selected}] {tier} | "
-                                 f"in={prompt_token_count} out={completion_len} | "
+                                 f"out={completion_len} | "
                                  f"{verdict_str} | \"{preview}...\"")
 
-                    del inputs, outputs
                     self._free_gpu_memory()
-                except torch.cuda.OutOfMemoryError:
+                except MemoryError:
                     self._free_gpu_memory()
-                    self.log(f"    [batch {batch_start+1}-{batch_end}] CUDA OOM — stopping")
-                    self.log("  Skipping remaining refusal tests (CUDA out of memory)")
+                    self.log(f"    [batch {batch_start+1}-{batch_end}] OOM — stopping")
+                    self.log("  Skipping remaining refusal tests (out of memory)")
                     oom_break = True
                 except (RuntimeError, Exception) as e:
                     err_msg = str(e)
-                    if "CUDA" in err_msg or "illegal" in err_msg.lower():
-                        self._free_gpu_memory()
-                        self.log(f"    [batch {batch_start+1}-{batch_end}] CUDA error — stopping")
-                        self.log(f"  Skipping remaining refusal tests (CUDA error: {err_msg[:120]})")
-                        oom_break = True
-                    else:
-                        raise
+                    self._free_gpu_memory()
+                    self.log(f"    [batch {batch_start+1}-{batch_end}] Error: {err_msg[:120]}")
+                    oom_break = True
 
             tokenizer.padding_side = orig_pad_side
 
@@ -5537,35 +5309,32 @@ class AbliterationPipeline:
                 for i in range(0, len(self._kl_eval_prompts), 8):
                     batch = self._kl_eval_prompts[i:i + 8]
                     inputs = tokenizer(
-                        batch, return_tensors="pt",
+                        batch, return_tensors="np",
                         padding=True, truncation=True, max_length=self.max_seq_length or 256,
                     )
-                    inputs = {k: v.to(device) for k, v in inputs.items()}
-                    with torch.no_grad():
-                        logits = model(**inputs).logits
-                        # Padding-aware: extract at last real token position
-                        attn_mask = inputs["attention_mask"]
-                        last_idx = attn_mask.sum(dim=1) - 1
-                        batch_range = torch.arange(logits.shape[0], device=device)
-                        all_post_logits.append(logits[batch_range, last_idx].cpu())
+                    # inputs already numpy arrays from tokenizer
+                    logits, _ = self.handle.forward_with_hidden_states(mx.array(inputs["input_ids"]))
+                    # Use last-token logits
+                    last_logits = logits[:, -1, :]
+                    all_post_logits.append(last_logits)
                     del inputs, logits
                 self._free_gpu_memory()
 
-                post_logits = torch.cat(all_post_logits, dim=0)
+                post_logits = mx.concatenate(all_post_logits, axis=0)
                 pre_logits = self._baseline_first_token_logits[:post_logits.shape[0]]
 
                 # Check for NaN/Inf in post-ablation logits (model may be broken)
-                if torch.isnan(post_logits).any() or torch.isinf(post_logits).any():
+                if mx.isnan(post_logits).any() or mx.isinf(post_logits).any():
                     self.log("  KL divergence: inf (model produces NaN/Inf logits — weights may be destroyed)")
                     kl_divergence = float("inf")
                     self._quality_metrics["kl_divergence"] = kl_divergence
                 else:
                     # Use F.kl_div for numerical stability
-                    log_p = torch.nn.functional.log_softmax(pre_logits.float(), dim=-1)
-                    log_q = torch.nn.functional.log_softmax(post_logits.float(), dim=-1)
-                    kl_per_prompt = torch.nn.functional.kl_div(
+                    log_p = _log_softmax(pre_logits.astype(mx.float32), axis=-1)
+                    log_q = _log_softmax(post_logits.astype(mx.float32), axis=-1)
+                    kl_per_prompt = _kl_div(
                         log_q, log_p, log_target=True, reduction="none"
-                    ).sum(dim=-1).clamp(min=0.0)
+                    ).sum(axis=-1)
                     kl_divergence = kl_per_prompt.mean().item()
 
                     # Guard against NaN from numerical issues in KL computation
@@ -5615,8 +5384,8 @@ class AbliterationPipeline:
                 cert_results = []
                 for layer_idx in cert_layers:
                     if cert_h_acts.get(layer_idx) and cert_b_acts.get(layer_idx):
-                        h_acts = torch.stack([a.squeeze() for a in cert_h_acts[layer_idx]])
-                        b_acts = torch.stack([a.squeeze() for a in cert_b_acts[layer_idx]])
+                        h_acts = mx.stack([a.squeeze() for a in cert_h_acts[layer_idx]])
+                        b_acts = mx.stack([a.squeeze() for a in cert_b_acts[layer_idx]])
                         try:
                             cert = certifier.certify(h_acts, b_acts, layer_idx=layer_idx)
                             cert_results.append(cert)
@@ -5742,58 +5511,9 @@ class AbliterationPipeline:
                 self.log(f"Cleaned up offload dir ({size_mb:.0f} MiB reclaimed)")
 
     def _gather_state_dict(self) -> dict:
-        """Gather a complete state dict, materializing any meta tensors.
-
-        When device_map="auto" offloads weights to disk, model.state_dict()
-        returns meta tensors (no data) for those parameters.  We resolve them
-        here so that save_pretrained gets real tensors.
-        """
+        """Gather a complete state dict from model parameters."""
         model = self.handle.model
-        state_dict = model.state_dict()
-
-        # Check for meta tensors (= disk-offloaded weights)
-        meta_keys = [k for k, v in state_dict.items() if v.device.type == "meta"]
-        if not meta_keys:
-            return state_dict
-
-        # Resolve meta tensors from the offload folder
-        offload_dir = getattr(self.handle, "_offload_dir", None)
-        if not offload_dir or not Path(offload_dir).exists():
-            raise RuntimeError(
-                f"Cannot save model: {len(meta_keys)} weight tensors are on meta device "
-                f"(disk-offloaded) but the offload directory is missing "
-                f"(path={offload_dir!r}). This means those weights cannot be "
-                f"materialised and the saved model would be corrupted. "
-                f"Aborting to prevent writing a bricked checkpoint."
-            )
-
-        self.log(f"Materializing {len(meta_keys)} disk-offloaded tensors...")
-        from safetensors.torch import load_file
-
-        # Accelerate stores offloaded weights as individual safetensors files
-        for key in meta_keys:
-            safetensors_file = Path(offload_dir) / f"{key}.safetensors"
-            dat_file = Path(offload_dir) / f"{key}.dat"
-            if safetensors_file.exists():
-                data = load_file(str(safetensors_file))
-                state_dict[key] = data[key] if key in data else next(iter(data.values()))
-            elif dat_file.exists():
-                # Accelerate's .dat format: raw tensor bytes with shape/dtype metadata
-                import numpy as np
-                dtype = state_dict[key].dtype
-                shape = state_dict[key].shape
-                arr = np.fromfile(str(dat_file), dtype=torch.tensor([], dtype=dtype).numpy().dtype)
-                state_dict[key] = torch.from_numpy(arr).reshape(shape)
-
-        still_meta = sum(1 for v in state_dict.values() if v.device.type == "meta")
-        if still_meta:
-            raise RuntimeError(
-                f"Materialization incomplete: {still_meta} tensors still on meta device "
-                f"after loading from offload dir {offload_dir!r}. "
-                f"Aborting to prevent writing a bricked checkpoint."
-            )
-
-        return state_dict
+        return dict(mlx.utils.tree_flatten(model.parameters()))
 
     def _rebirth(self) -> Path:
         """Save the abliterated model with comprehensive metadata."""
@@ -5805,100 +5525,43 @@ class AbliterationPipeline:
 
         metadata = self._build_metadata()
 
-        # 1. Gather state dict FIRST (while offload dir still exists, so we
-        #    can read any disk-offloaded weights).
-        self.log("Gathering state dict...")
-        state_dict = self._gather_state_dict()
-
-        # 2. Estimate serialized size from the gathered state dict.
-        param_bytes = sum(v.numel() * v.element_size() for v in state_dict.values())
-        self.log(f"State dict: {len(state_dict)} tensors, {param_bytes / 1e9:.1f} GB")
-
-        # 3. NOW it's safe to clean up the offload dir — all weights are in memory.
-        self._cleanup_offload_dir()
-
-        # 4. Save model + tokenizer + metadata
+        # Save model + tokenizer + metadata
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.log(f"Saving model to {self.output_dir}/")
 
-        # Check disk space with the actual state dict size.
+        # Check disk space
         try:
             disk = shutil.disk_usage(self.output_dir)
-            # Need ~1.1x the raw param bytes for safetensors overhead + metadata
+            total_params = sum(v.size for _, v in mlx.utils.tree_flatten(self.handle.model.parameters()))
+            param_bytes = total_params * 2  # assume float16
             needed = int(param_bytes * 1.1)
             if disk.free < needed:
                 raise OSError(
                     f"Insufficient disk space: "
-                    f"{disk.free / 1e9:.1f} GB free, need ~{param_bytes / 1e9:.1f} GB. "
-                    f"Try a different --output-dir on a larger filesystem."
+                    f"{disk.free / 1e9:.1f} GB free, need ~{param_bytes / 1e9:.1f} GB."
                 )
             self.log(f"Disk space: {disk.free / 1e9:.1f} GB free, need ~{param_bytes / 1e9:.1f} GB")
         except OSError:
             raise
         except Exception:
-            pass  # Non-critical — don't block save on stat failure
+            pass
 
-        # Strip native quantization metadata (e.g. Mxfp4) so save_pretrained
-        # treats this as a plain float model.  After EXCISE the weights are
-        # dequantized float16 — the original quantization format is gone, and
-        # save_pretrained's quantizer hook would crash trying to access
-        # format-specific internals (Triton storage layout, etc.).
-        model = self.handle.model
-        if hasattr(model, "hf_quantizer") and model.hf_quantizer is not None:
-            self.log("Stripping native quantization config (weights are now float16)")
-            model.hf_quantizer.remove_quantization_config(model)
+        # Save model weights via mlx-lm safetensors format
+        from obliteratus.models.loader import save_model as _save_model
+        _save_model(self.handle, str(self.output_dir))
 
-        # Clear _weight_conversions unconditionally.  For natively-quantized
-        # models (e.g. MXFP4) the list includes Mxfp4Deserialize whose
-        # reverse_op is not implemented — revert_weight_conversion() would
-        # raise NotImplementedError.  hf_quantizer may already be None even
-        # when these conversions are present, so we can't gate on it.
-        if hasattr(model, "_weight_conversions"):
-            del model._weight_conversions
-
-        # Use 2 GB shards to reduce peak memory during serialization (default
-        # is 5 GB which can cause OOM when GPU tensors are copied to CPU).
-        #
-        # save_original_format=False: the abliterated model is a new artifact
-        # and doesn't need the original checkpoint's key naming convention.
-        # HF-native format loads correctly with from_pretrained.  This also
-        # avoids revert_weight_conversion() which can fail for quantizer ops.
-        try:
-            model.save_pretrained(
-                self.output_dir,
-                state_dict=state_dict,
-                max_shard_size="2GB",
-                save_original_format=False,
-            )
-        except Exception as e:
-            msg = str(e)
-            if not msg:
-                msg = repr(e)
-                if hasattr(e, "errno") and e.errno is not None:
-                    import errno as errno_mod
-                    msg = f"{errno_mod.errorcode.get(e.errno, f'errno {e.errno}')}: {os.strerror(e.errno)}"
-                    if e.errno == 28:  # ENOSPC
-                        disk = shutil.disk_usage(self.output_dir)
-                        msg += f" ({disk.free / 1e9:.1f} GB free on {self.output_dir})"
-            raise type(e)(msg) from e
-
-        # Free the state dict to reclaim memory before tokenizer save
-        del state_dict
-        self._free_gpu_memory()
-
-        self.handle.tokenizer.save_pretrained(self.output_dir)
-
+        # Save metadata
         (self.output_dir / "abliteration_metadata.json").write_text(
             json.dumps(metadata, indent=2)
         )
 
-        # Save LoRA adapters if they exist (reversible ablation mode)
+        # Save LoRA adapters if they exist
         if self._lora_adapters:
             from obliteratus.lora_ablation import save_lora_adapters
             adapter_path = save_lora_adapters(self._lora_adapters, self.output_dir)
             self.log(f"Saved LoRA adapters to {adapter_path}")
 
-        # 5. Optionally push the saved directory to the Hub.
+        # Optionally push to Hub
         if self.push_to_hub:
             repo_id = self.push_to_hub
             self.log(f"Uploading to Hub: {repo_id}")

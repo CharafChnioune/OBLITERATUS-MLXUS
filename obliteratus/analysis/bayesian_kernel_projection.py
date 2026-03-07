@@ -23,7 +23,7 @@ this implementation works on pre-collected activations, making each
 trial fast enough for hundreds of evaluations.
 
 References:
-    - p-e-w (2025): Heretic — Automated abliteration via dual-objective
+    - p-e-w (2025): Heretic -- Automated abliteration via dual-objective
       optimization (GitHub: p-e-w/heretic)
     - Bergstra et al. (2011): Algorithms for Hyper-Parameter Optimization
       (TPE algorithm)
@@ -36,7 +36,7 @@ import logging
 import random
 from dataclasses import dataclass
 
-import torch
+import mlx.core as mx
 
 logger = logging.getLogger(__name__)
 
@@ -108,9 +108,9 @@ class BayesianKernelProjection:
 
     def optimize(
         self,
-        harmful_acts: dict[int, list[torch.Tensor]],
-        harmless_acts: dict[int, list[torch.Tensor]],
-        refusal_directions: dict[int, torch.Tensor],
+        harmful_acts: dict[int, list[mx.array]],
+        harmless_acts: dict[int, list[mx.array]],
+        refusal_directions: dict[int, mx.array],
         max_directions: int = 8,
     ) -> BayesianOptimizationResult:
         """Run Bayesian optimization over projection configurations.
@@ -125,7 +125,7 @@ class BayesianKernelProjection:
             BayesianOptimizationResult with the optimal configuration.
         """
         random.seed(self.seed)
-        torch.manual_seed(self.seed)
+        mx.random.seed(self.seed)
 
         layers = sorted(set(harmful_acts.keys()) & set(harmless_acts.keys()) & set(refusal_directions.keys()))
         n_layers = len(layers)
@@ -169,7 +169,7 @@ class BayesianKernelProjection:
         # Pareto front
         pareto = self._pareto_front(trials)
 
-        # Layer importance: how often each layer appears in top-10 configs
+        # Layer importance
         top_10 = sorted(trials, key=lambda t: t.combined_score)[:max(10, len(trials) // 10)]
         layer_importance = {}
         for ly in layers:
@@ -192,31 +192,25 @@ class BayesianKernelProjection:
 
     def _precompute_stats(
         self,
-        harmful_acts: dict[int, list[torch.Tensor]],
-        harmless_acts: dict[int, list[torch.Tensor]],
-        refusal_directions: dict[int, torch.Tensor],
+        harmful_acts: dict[int, list[mx.array]],
+        harmless_acts: dict[int, list[mx.array]],
+        refusal_directions: dict[int, mx.array],
         layers: list[int],
     ) -> dict:
         """Pre-compute per-layer statistics for fast trial evaluation."""
         stats = {}
         for ly in layers:
-            H = torch.stack([a.squeeze() for a in harmful_acts[ly]]).float()
-            B = torch.stack([a.squeeze() for a in harmless_acts[ly]]).float()
-            r = refusal_directions[ly].float().squeeze()
-            r = r / r.norm().clamp(min=1e-10)
+            H = mx.stack([a.squeeze() for a in harmful_acts[ly]]).astype(mx.float32)
+            B = mx.stack([a.squeeze() for a in harmless_acts[ly]]).astype(mx.float32)
+            r = refusal_directions[ly].astype(mx.float32).squeeze()
+            r = r / mx.clip(mx.linalg.norm(r), a_min=1e-10, a_max=None)
 
-            # Refusal projections
-            harm_projs = H @ r  # (n_harm,)
-            safe_projs = B @ r  # (n_safe,)
+            harm_projs = H @ r
+            safe_projs = B @ r
 
-            # Refusal signal strength
-            refusal_signal = (harm_projs.mean() - safe_projs.mean()).abs().item()
-
-            # Harmless variance along this direction
+            refusal_signal = mx.abs(harm_projs.mean() - safe_projs.mean()).item()
             safe_var = safe_projs.var().item()
-
-            # Harmless activation norms
-            safe_norms = B.norm(dim=1)
+            safe_norms = mx.linalg.norm(B, axis=1)
             mean_safe_norm = safe_norms.mean().item()
 
             stats[ly] = {
@@ -256,25 +250,19 @@ class BayesianKernelProjection:
             safe_var = st["safe_variance"]
             safe_norm = st["mean_safe_norm"]
 
-            # Refusal removed at this layer (proportional to weight)
             removed = refusal * w
             total_refusal_removed += removed
             total_refusal_available += refusal
 
-            # Distortion: projecting out causes distortion proportional to
-            # the variance along the direction in harmless activations
-            # Regularization reduces distortion at cost of less refusal removal
             reg = config.regularization
             distortion = w * safe_var / max(safe_norm ** 2, 1e-10) * (1.0 - reg)
             total_distortion += distortion
 
-        # Normalize
         if total_refusal_available > 0:
             refusal_reduction = total_refusal_removed / total_refusal_available
         else:
             refusal_reduction = 0.0
 
-        # Combined objective: minimize (1 - refusal_reduction) * w1 + distortion * w2
         score = (
             self.refusal_weight * (1.0 - refusal_reduction)
             + self.distortion_weight * total_distortion
@@ -294,13 +282,11 @@ class BayesianKernelProjection:
         """Generate a random projection configuration."""
         n_layers = len(layers)
 
-        # Random layer range
         start_idx = random.randint(0, n_layers - 1)
         end_idx = random.randint(start_idx, n_layers - 1)
         start = layers[start_idx]
         end = layers[end_idx]
 
-        # Random per-layer weights
         weights = {}
         for ly in layers:
             if start <= ly <= end:
@@ -326,15 +312,13 @@ class BayesianKernelProjection:
         layers: list[int],
         max_directions: int,
     ) -> ProjectionConfig:
-        """TPE-inspired sampling: bias towards configurations similar to good trials."""
+        """TPE-inspired sampling."""
         n_layers = len(layers)
 
-        # Split trials into good (bottom 25%) and bad (top 75%)
         sorted_trials = sorted(trials, key=lambda t: t.combined_score)
         n_good = max(1, len(sorted_trials) // 4)
         good_trials = sorted_trials[:n_good]
 
-        # Sample layer range from good trials (with some noise)
         ref = random.choice(good_trials).config
         try:
             ref_start_idx = layers.index(ref.layer_range[0])
@@ -351,7 +335,6 @@ class BayesianKernelProjection:
         start = layers[start_idx]
         end = layers[end_idx]
 
-        # Sample per-layer weights from good trial weights + noise
         weights = {}
         for ly in layers:
             if start <= ly <= end:
@@ -414,7 +397,7 @@ class BayesianKernelProjection:
 
         lines.append(f"Pareto-optimal configs: {len(result.pareto_configs)}")
         if result.pareto_configs:
-            lines.append("  Refusal ↑     Distortion ↓")
+            lines.append("  Refusal ^     Distortion v")
             for p in result.pareto_configs[:5]:
                 lines.append(
                     f"  {p.refusal_reduction:6.1%}        {p.harmless_distortion:.6f}"

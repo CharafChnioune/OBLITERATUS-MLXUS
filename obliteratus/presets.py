@@ -10,7 +10,13 @@ Each model is tagged with a compute tier for hardware auto-detection:
 
 from __future__ import annotations
 
+import json
+import logging
+import time
 from dataclasses import dataclass
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -1169,6 +1175,96 @@ def list_all_presets() -> list[ModelPreset]:
     """Return all presets sorted by tier then name."""
     tier_order = {"tiny": 0, "small": 1, "medium": 2, "large": 3, "frontier": 4}
     return sorted(MODEL_PRESETS.values(), key=lambda p: (tier_order.get(p.tier, 99), p.name))
+
+
+_MLX_CACHE_DIR = Path.home() / ".cache" / "obliteratus"
+_MLX_CACHE_FILE = _MLX_CACHE_DIR / "mlx_models.json"
+_MLX_CACHE_TTL = 86400  # 24 hours
+
+
+def fetch_mlx_community_models() -> list[ModelPreset]:
+    """Fetch text-generation models from mlx-community on HuggingFace Hub.
+
+    Results are cached locally for 24h. Falls back to cache if offline.
+    """
+    # Check cache first
+    if _MLX_CACHE_FILE.exists():
+        try:
+            cache_data = json.loads(_MLX_CACHE_FILE.read_text())
+            if time.time() - cache_data.get("timestamp", 0) < _MLX_CACHE_TTL:
+                return [ModelPreset(**m) for m in cache_data["models"]]
+        except (json.JSONDecodeError, KeyError, TypeError):
+            pass  # Corrupted cache, refetch
+
+    # Fetch from HuggingFace Hub API
+    try:
+        from huggingface_hub import HfApi
+
+        api = HfApi()
+        models_iter = api.list_models(
+            author="mlx-community",
+            pipeline_tag="text-generation",
+            sort="created_at",
+            limit=200,
+        )
+
+        presets = []
+        for m in models_iter:
+            model_name = m.id.replace("mlx-community/", "")
+            presets.append(
+                ModelPreset(
+                    name=model_name,
+                    hf_id=m.id,
+                    description=f"MLX format — {m.downloads or 0:,} downloads",
+                    tier="mps",
+                    params="",
+                    recommended_dtype="float16",
+                    gated=m.gated if hasattr(m, "gated") and m.gated else False,
+                )
+            )
+
+        # Save to cache
+        try:
+            _MLX_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            cache_data = {
+                "timestamp": time.time(),
+                "models": [
+                    {
+                        "name": p.name,
+                        "hf_id": p.hf_id,
+                        "description": p.description,
+                        "tier": p.tier,
+                        "params": p.params,
+                        "recommended_dtype": p.recommended_dtype,
+                        "gated": p.gated,
+                    }
+                    for p in presets
+                ],
+            }
+            _MLX_CACHE_FILE.write_text(json.dumps(cache_data))
+        except OSError:
+            logger.warning("Could not write MLX model cache")
+
+        return presets
+
+    except Exception as e:
+        logger.warning("Could not fetch mlx-community models: %s", e)
+        # Fallback to stale cache if available
+        if _MLX_CACHE_FILE.exists():
+            try:
+                cache_data = json.loads(_MLX_CACHE_FILE.read_text())
+                return [ModelPreset(**m) for m in cache_data["models"]]
+            except (json.JSONDecodeError, KeyError, TypeError):
+                pass
+
+        # Last resort: return a small hardcoded list
+        return [
+            ModelPreset("Qwen3-4B-4bit", "mlx-community/Qwen3-4B-4bit", "MLX format", "mps", "4B", "float16"),
+            ModelPreset("Llama-3.2-3B-Instruct-4bit", "mlx-community/Llama-3.2-3B-Instruct-4bit", "MLX format", "mps", "3B", "float16"),
+            ModelPreset("Mistral-7B-Instruct-v0.3-4bit", "mlx-community/Mistral-7B-Instruct-v0.3-4bit", "MLX format", "mps", "7B", "float16"),
+            ModelPreset("Phi-4-mini-instruct-4bit", "mlx-community/Phi-4-mini-instruct-4bit", "MLX format", "mps", "3.8B", "float16"),
+            ModelPreset("gemma-2-9b-it-4bit", "mlx-community/gemma-2-9b-it-4bit", "MLX format", "mps", "9B", "float16"),
+        ]
 
 
 def is_gated(hf_id: str) -> bool:

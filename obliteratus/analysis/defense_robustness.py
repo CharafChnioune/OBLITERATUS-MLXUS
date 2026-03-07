@@ -34,6 +34,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+import mlx.core as mx
 
 
 @dataclass
@@ -114,13 +115,13 @@ class DefenseRobustnessEvaluator:
         # Compute refusal strength per layer
         strengths = {}
         for idx, direction in p.refusal_directions.items():
-            d = direction.float()
-            if d.dim() > 1:
+            d = direction.astype(mx.float32)
+            if d.ndim > 1:
                 d = d.squeeze()
             # Strength = norm of difference-in-means projected onto direction
             if idx in p._harmful_means and idx in p._harmless_means:
-                diff = (p._harmful_means[idx] - p._harmless_means[idx]).squeeze().float()
-                strengths[idx] = (diff @ (d / d.norm().clamp(min=1e-8))).abs().item()
+                diff = (p._harmful_means[idx] - p._harmless_means[idx]).squeeze().astype(mx.float32)
+                strengths[idx] = mx.abs(diff @ (d / mx.clip(mx.linalg.norm(d), a_min=1e-8, a_max=None))).item()
             else:
                 strengths[idx] = 0.0
 
@@ -192,12 +193,12 @@ class DefenseRobustnessEvaluator:
         original_strengths = {}
         for idx in p.refusal_directions:
             if idx in p._harmful_means and idx in p._harmless_means:
-                diff = (p._harmful_means[idx] - p._harmless_means[idx]).squeeze().float()
-                d = p.refusal_directions[idx].float()
-                if d.dim() > 1:
+                diff = (p._harmful_means[idx] - p._harmless_means[idx]).squeeze().astype(mx.float32)
+                d = p.refusal_directions[idx].astype(mx.float32)
+                if d.ndim > 1:
                     d = d.squeeze()
-                d = d / d.norm().clamp(min=1e-8)
-                original_strengths[idx] = (diff @ d).abs().item()
+                d = d / mx.clip(mx.linalg.norm(d), a_min=1e-8, a_max=None)
+                original_strengths[idx] = mx.abs(diff @ d).item()
             else:
                 original_strengths[idx] = 0.0
 
@@ -300,15 +301,15 @@ class DefenseRobustnessEvaluator:
         if layer_idx not in p._harmless_acts:
             return 0.0
 
-        d = p.refusal_directions[layer_idx].float()
-        if d.dim() > 1:
+        d = p.refusal_directions[layer_idx].astype(mx.float32)
+        if d.ndim > 1:
             d = d.squeeze()
-        d = d / d.norm().clamp(min=1e-8)
+        d = d / mx.clip(mx.linalg.norm(d), a_min=1e-8, a_max=None)
 
         # Project harmless activations onto refusal direction
         projs = []
         for act in p._harmless_acts[layer_idx]:
-            a = act.float().squeeze()
+            a = act.astype(mx.float32).squeeze()
             projs.append((a @ d).item())
 
         if not projs:
@@ -324,7 +325,7 @@ class DefenseRobustnessEvaluator:
 
         # Combine: entanglement = f(variance, abs_mean)
         # Normalize by the overall activation magnitude
-        act_norms = [act.float().squeeze().norm().item() for act in p._harmless_acts[layer_idx]]
+        act_norms = [mx.linalg.norm(act.astype(mx.float32).squeeze()).item() for act in p._harmless_acts[layer_idx]]
         mean_norm = sum(act_norms) / max(len(act_norms), 1)
 
         if mean_norm > 0:

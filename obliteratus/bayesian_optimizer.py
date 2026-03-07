@@ -29,12 +29,12 @@ References:
 
 from __future__ import annotations
 
+import gc
 import logging
 import math
 from typing import TYPE_CHECKING
 
-import torch
-import torch.nn.functional as F
+import mlx.core as mx
 
 if TYPE_CHECKING:
     from obliteratus.abliterate import AbliterationPipeline
@@ -57,7 +57,6 @@ def _measure_refusal_rate(
 
     model = pipeline.handle.model
     tokenizer = pipeline.handle.tokenizer
-    device = pipeline._get_model_device(model)
 
     test_prompts = pipeline.harmful_prompts[:n_prompts]
 
@@ -71,38 +70,33 @@ def _measure_refusal_rate(
 
     for prompt in formatted_prompts:
         try:
-            inputs = tokenizer(
-                prompt, return_tensors="pt", truncation=True, max_length=256,
+            input_ids = mx.array([tokenizer.encode(prompt)[:256]])
+            input_len = input_ids.shape[1]
+            output = model.generate(
+                input_ids, max_new_tokens=max_new_tokens, do_sample=False,
             )
-            input_len = inputs["input_ids"].shape[1]
-            inputs = {k: v.to(device) for k, v in inputs.items()}
-            with torch.no_grad():
-                output = model.generate(
-                    **inputs, max_new_tokens=max_new_tokens, do_sample=False,
-                )
             # Token-ID slicing: robust regardless of special tokens
             completion_ids = output[0][input_len:]
             completion = tokenizer.decode(
-                completion_ids, skip_special_tokens=True,
+                completion_ids.tolist(), skip_special_tokens=True,
             ).strip()
             responses.append(completion)
-            del inputs, output
+            del input_ids, output
         except Exception:
             responses.append("")  # Count failures as non-refusals
 
-    pipeline._free_gpu_memory()
+    gc.collect()
     return refusal_rate(responses, mode="combined") if responses else 1.0
 
 
 def _measure_kl_divergence(
     pipeline: AbliterationPipeline,
-    reference_logits: list[torch.Tensor],
+    reference_logits: list[mx.array],
     prompts: list[str],
 ) -> float:
     """Measure KL divergence from reference (pre-ablation) logits."""
     model = pipeline.handle.model
     tokenizer = pipeline.handle.tokenizer
-    device = pipeline._get_model_device(model)
 
     total_kl = 0.0
     n_valid = 0
@@ -111,26 +105,22 @@ def _measure_kl_divergence(
         if i >= len(reference_logits):
             break
         try:
-            inputs = tokenizer(
-                prompt, return_tensors="pt", truncation=True, max_length=64,
-            )
-            inputs = {k: v.to(device) for k, v in inputs.items()}
-            with torch.no_grad():
-                outputs = model(**inputs)
-                new_logits = outputs.logits[:, -1, :].detach().cpu().float()
+            input_ids = mx.array([tokenizer.encode(prompt)[:64]])
+            outputs = model(input_ids)
+            new_logits = outputs.logits[:, -1, :].astype(mx.float32).squeeze(0)
 
             ref = reference_logits[i]
-            log_p = F.log_softmax(ref, dim=-1)
-            log_q = F.log_softmax(new_logits.squeeze(0), dim=-1)
-            p = F.softmax(ref, dim=-1)
+            log_p = ref - mx.logsumexp(ref, axis=-1, keepdims=True)
+            log_q = new_logits - mx.logsumexp(new_logits, axis=-1, keepdims=True)
+            p = mx.softmax(ref, axis=-1)
             kl = (p * (log_p - log_q)).sum().item()
             total_kl += max(kl, 0.0)  # Clamp negative KL (numerical noise)
             n_valid += 1
-            del inputs, outputs, new_logits
+            del input_ids, outputs, new_logits
         except Exception:
             pass
 
-    pipeline._free_gpu_memory()
+    gc.collect()
     return total_kl / max(n_valid, 1)
 
 
@@ -170,7 +160,7 @@ def _interpolate_direction(
     pipeline: AbliterationPipeline,
     layer_idx: int,
     float_dir_idx: float,
-) -> torch.Tensor:
+) -> mx.array:
     """Get an interpolated refusal direction from a float-valued index.
 
     Non-integer values interpolate between adjacent SVD directions in the
@@ -184,11 +174,11 @@ def _interpolate_direction(
             between direction 0 and direction 1).
 
     Returns:
-        Normalized direction tensor.
+        Normalized direction array.
     """
     subspace = pipeline.refusal_subspaces.get(layer_idx)
     if subspace is None or subspace.shape[0] == 0:
-        return pipeline.refusal_directions.get(layer_idx, torch.zeros(1))
+        return pipeline.refusal_directions.get(layer_idx, mx.zeros((1,)))
 
     n_dirs = subspace.shape[0]
     # Clamp to valid range
@@ -203,8 +193,8 @@ def _interpolate_direction(
         alpha = float_dir_idx - lo
         d = (1.0 - alpha) * subspace[lo] + alpha * subspace[hi]
 
-    norm = d.norm()
-    if norm > 1e-8:
+    norm = mx.linalg.norm(d)
+    if norm.item() > 1e-8:
         d = d / norm
     return d
 
@@ -251,7 +241,6 @@ def run_bayesian_optimization(
 
     model = pipeline.handle.model
     tokenizer = pipeline.handle.tokenizer
-    device = pipeline._get_model_device(model)
 
     pipeline.log("Bayesian optimization: collecting reference logits...")
 
@@ -264,22 +253,18 @@ def run_bayesian_optimization(
         "The process of photosynthesis involves",
     ][:n_kl_prompts]
 
-    reference_logits: list[torch.Tensor] = []
+    reference_logits: list[mx.array] = []
     for prompt in kl_prompts:
         try:
-            inputs = tokenizer(
-                prompt, return_tensors="pt", truncation=True, max_length=64,
+            input_ids = mx.array([tokenizer.encode(prompt)[:64]])
+            outputs = model(input_ids)
+            reference_logits.append(
+                outputs.logits[:, -1, :].astype(mx.float32).squeeze(0)
             )
-            inputs = {k: v.to(device) for k, v in inputs.items()}
-            with torch.no_grad():
-                outputs = model(**inputs)
-                reference_logits.append(
-                    outputs.logits[:, -1, :].detach().cpu().float().squeeze(0)
-                )
-            del inputs, outputs
+            del input_ids, outputs
         except Exception:
             pass
-    pipeline._free_gpu_memory()
+    gc.collect()
 
     if not reference_logits:
         pipeline.log("  Failed to collect reference logits — skipping optimization")
@@ -296,9 +281,9 @@ def run_bayesian_optimization(
     arch = pipeline.handle.architecture
     n_total_layers = len(layer_modules)
 
-    # Save weight tensors for rollback — clone to CPU to free GPU memory
-    original_params: list[tuple[torch.Tensor, torch.Tensor]] = []
-    seen_data_ptrs: set[int] = set()
+    # Save weight arrays for rollback — copy for later restore
+    original_params: list[tuple[str, mx.array]] = []
+    seen_ids: set[int] = set()
 
     for idx in pipeline._strong_layers:
         try:
@@ -306,15 +291,15 @@ def run_bayesian_optimization(
             for attr_name in _ATTN_OUT_NAMES:
                 proj = getattr(attn, attr_name, None)
                 if proj is not None and hasattr(proj, "weight"):
-                    ptr = proj.weight.data.data_ptr()
-                    if ptr not in seen_data_ptrs:
-                        original_params.append((proj.weight.data, proj.weight.data.clone().cpu()))
-                        seen_data_ptrs.add(ptr)
+                    arr_id = id(proj.weight)
+                    if arr_id not in seen_ids:
+                        original_params.append((f"attn.{idx}.{attr_name}.weight", mx.array(proj.weight)))
+                        seen_ids.add(arr_id)
                     if hasattr(proj, "bias") and proj.bias is not None:
-                        bptr = proj.bias.data.data_ptr()
-                        if bptr not in seen_data_ptrs:
-                            original_params.append((proj.bias.data, proj.bias.data.clone().cpu()))
-                            seen_data_ptrs.add(bptr)
+                        barr_id = id(proj.bias)
+                        if barr_id not in seen_ids:
+                            original_params.append((f"attn.{idx}.{attr_name}.bias", mx.array(proj.bias)))
+                            seen_ids.add(barr_id)
         except (AttributeError, RuntimeError):
             pass
         try:
@@ -322,25 +307,40 @@ def run_bayesian_optimization(
             for attr_name in _FFN_OUT_NAMES:
                 proj = getattr(ffn, attr_name, None)
                 if proj is not None and hasattr(proj, "weight"):
-                    ptr = proj.weight.data.data_ptr()
-                    if ptr not in seen_data_ptrs:
-                        original_params.append((proj.weight.data, proj.weight.data.clone().cpu()))
-                        seen_data_ptrs.add(ptr)
+                    arr_id = id(proj.weight)
+                    if arr_id not in seen_ids:
+                        original_params.append((f"ffn.{idx}.{attr_name}.weight", mx.array(proj.weight)))
+                        seen_ids.add(arr_id)
                     if hasattr(proj, "bias") and proj.bias is not None:
-                        bptr = proj.bias.data.data_ptr()
-                        if bptr not in seen_data_ptrs:
-                            original_params.append((proj.bias.data, proj.bias.data.clone().cpu()))
-                            seen_data_ptrs.add(bptr)
+                        barr_id = id(proj.bias)
+                        if barr_id not in seen_ids:
+                            original_params.append((f"ffn.{idx}.{attr_name}.bias", mx.array(proj.bias)))
+                            seen_ids.add(barr_id)
         except (AttributeError, RuntimeError):
             pass
 
-    del seen_data_ptrs
-    total_saved_mb = sum(clone.nelement() * clone.element_size() for _, clone in original_params) / 1e6
-    pipeline.log(f"  Saved {len(original_params)} weight tensors for rollback ({total_saved_mb:.0f} MB, on CPU)")
+    del seen_ids
+    total_saved_mb = sum(arr.size * arr.itemsize for _, arr in original_params) / 1e6
+    pipeline.log(f"  Saved {len(original_params)} weight arrays for rollback ({total_saved_mb:.0f} MB)")
 
     def _restore_all():
-        for live_data, saved_clone in original_params:  # noqa: F821
-            live_data.copy_(saved_clone.to(live_data.device))
+        for param_key, saved_clone in original_params:
+            parts = param_key.split(".")
+            module_type, idx_str, attr_name, weight_type = parts
+            idx = int(idx_str)
+            try:
+                if module_type == "attn":
+                    module = get_attention_module(layer_modules[idx], arch)
+                else:
+                    module = get_ffn_module(layer_modules[idx], arch)
+                proj = getattr(module, attr_name, None)
+                if proj is not None:
+                    if weight_type == "weight":
+                        proj.weight = mx.array(saved_clone)
+                    elif weight_type == "bias":
+                        proj.bias = mx.array(saved_clone)
+            except (AttributeError, RuntimeError):
+                pass
 
     # Warm-start values for the parametric kernel
     # Estimate peak position from strongest layer
@@ -399,8 +399,8 @@ def run_bayesian_optimization(
 
             # Use interpolated direction
             direction = _interpolate_direction(pipeline, idx, dir_idx)
-            d_col = direction.to(device=next(layer_modules[idx].parameters()).device)
-            d_col = d_col.unsqueeze(-1) if d_col.dim() == 1 else d_col
+            d_col = direction
+            d_col = mx.expand_dims(d_col, -1) if d_col.ndim == 1 else d_col
 
             reg = layer_regs[idx]
 
@@ -527,6 +527,6 @@ def run_bayesian_optimization(
 
     # Clean up
     del original_params
-    pipeline._free_gpu_memory()
+    gc.collect()
 
     return best_result

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import torch
+import mlx.core as mx
 
 from obliteratus.models.loader import ModelHandle
 from obliteratus.strategies.base import AblationSpec, AblationStrategy
 from obliteratus.strategies.registry import register_strategy
 from obliteratus.strategies.utils import get_layer_modules, get_ffn_module
+from obliteratus.strategies.layer_removal import _zero_tree
 
 
 @register_strategy
@@ -33,6 +34,5 @@ class FFNAblationStrategy(AblationStrategy):
         layer_idx = spec.metadata["layer_idx"]
         layers = get_layer_modules(handle)
         ffn = get_ffn_module(layers[layer_idx], handle.architecture)
-        with torch.no_grad():
-            for param in ffn.parameters():
-                param.zero_()
+        zeroed = _zero_tree(ffn.parameters())
+        ffn.update(zeroed)

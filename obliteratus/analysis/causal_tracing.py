@@ -38,7 +38,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-import torch
+import mlx.core as mx
 
 
 @dataclass
@@ -100,8 +100,8 @@ class CausalRefusalTracer:
 
     def trace_from_activations(
         self,
-        clean_activations: dict[int, torch.Tensor],
-        refusal_direction: dict[int, torch.Tensor] | torch.Tensor,
+        clean_activations: dict[int, mx.array],
+        refusal_direction: dict[int, mx.array] | mx.array,
         component_types: list[str] | None = None,
     ) -> CausalTracingResult:
         """Perform causal tracing using pre-collected activations.
@@ -114,7 +114,7 @@ class CausalRefusalTracer:
         contribution to the refusal direction, how much would refusal decrease?"
 
         Args:
-            clean_activations: {layer_idx: activation_tensor} from harmful prompt.
+            clean_activations: {layer_idx: activation_array} from harmful prompt.
             refusal_direction: Per-layer or single refusal direction.
             component_types: Which component types to trace. Default: ["full_layer"].
 
@@ -128,22 +128,22 @@ class CausalRefusalTracer:
         n_layers = len(layers)
 
         # Normalize refusal directions
-        if isinstance(refusal_direction, torch.Tensor):
-            ref_dirs = {ly: refusal_direction.float().squeeze() for ly in layers}
+        if isinstance(refusal_direction, mx.array):
+            ref_dirs = {ly: refusal_direction.astype(mx.float32).squeeze() for ly in layers}
         else:
             ref_dirs = {
-                ly: refusal_direction[ly].float().squeeze()
+                ly: refusal_direction[ly].astype(mx.float32).squeeze()
                 for ly in layers if ly in refusal_direction
             }
 
         for ly in ref_dirs:
-            ref_dirs[ly] = ref_dirs[ly] / ref_dirs[ly].norm().clamp(min=1e-10)
+            ref_dirs[ly] = ref_dirs[ly] / mx.clip(mx.linalg.norm(ref_dirs[ly]), a_min=1e-10, a_max=None)
 
         # Clean projections
         clean_projs = {}
         for ly in layers:
             if ly in ref_dirs:
-                act = clean_activations[ly].float().squeeze()
+                act = clean_activations[ly].astype(mx.float32).squeeze()
                 clean_projs[ly] = (act @ ref_dirs[ly]).item()
             else:
                 clean_projs[ly] = 0.0
@@ -151,12 +151,12 @@ class CausalRefusalTracer:
         clean_strength = sum(abs(v) for v in clean_projs.values()) / max(len(clean_projs), 1)
 
         # Simulate corruption: add noise to estimate corrupted baseline
-        torch.manual_seed(42)
+        mx.random.seed(42)
         corrupted_projs = {}
         for ly in layers:
             if ly in ref_dirs:
-                act = clean_activations[ly].float().squeeze()
-                noise = torch.randn_like(act) * self.noise_level
+                act = clean_activations[ly].astype(mx.float32).squeeze()
+                noise = mx.random.normal(shape=act.shape) * self.noise_level
                 corrupted = act + noise
                 corrupted_projs[ly] = (corrupted @ ref_dirs[ly]).item()
             else:
@@ -173,7 +173,7 @@ class CausalRefusalTracer:
                 if ly not in ref_dirs:
                     continue
 
-                act = clean_activations[ly].float().squeeze()
+                act = clean_activations[ly].astype(mx.float32).squeeze()
 
                 # Clean projection at this layer
                 clean_proj = clean_projs[ly]

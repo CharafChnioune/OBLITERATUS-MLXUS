@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 
-import torch
+import mlx.core as mx
 from tqdm import tqdm
 
 from obliteratus.models.loader import ModelHandle
@@ -39,7 +40,6 @@ class Evaluator:
         self.text_column = text_column
         self.label_column = label_column
 
-    @torch.no_grad()
     def evaluate(self) -> dict[str, float]:
         """Run evaluation and return a dict of metric_name -> score."""
         if self.handle.task == "causal_lm":
@@ -50,10 +50,7 @@ class Evaluator:
             raise ValueError(f"Unsupported task: {self.handle.task}")
 
     def _evaluate_causal_lm(self) -> dict[str, float]:
-
-        model = self.handle.model
         tokenizer = self.handle.tokenizer
-        device = next(model.parameters()).device
 
         ds = self.dataset
         if self.max_samples is not None:
@@ -64,24 +61,28 @@ class Evaluator:
 
         for i in tqdm(range(0, len(ds), self.batch_size), desc="Evaluating PPL"):
             batch_texts = ds[i : i + self.batch_size][self.text_column]
-            encodings = tokenizer(
-                batch_texts,
-                return_tensors="pt",
-                truncation=True,
-                max_length=self.max_length,
-                padding=True,
-            ).to(device)
 
-            input_ids = encodings["input_ids"]
-            attention_mask = encodings["attention_mask"]
+            # Process one sample at a time (MLX doesn't have built-in padding)
+            for text in batch_texts:
+                tokens = tokenizer.encode(text)
+                if len(tokens) > self.max_length:
+                    tokens = tokens[:self.max_length]
+                if len(tokens) < 2:
+                    continue
 
-            outputs = model(input_ids=input_ids, attention_mask=attention_mask, labels=input_ids)
-            # Mask out padding tokens for loss computation
-            num_tokens = attention_mask[:, 1:].sum().item()
-            total_loss += outputs.loss.item() * num_tokens
-            total_tokens += num_tokens
+                input_ids = mx.array([tokens])
+                logits, _ = self.handle.forward_with_hidden_states(input_ids)
 
-        import math
+                # Manual cross-entropy loss
+                shift_logits = logits[0, :-1, :]
+                shift_labels = mx.array(tokens[1:])
+
+                log_probs = shift_logits - mx.logsumexp(shift_logits, axis=-1, keepdims=True)
+                indices = mx.arange(len(shift_labels))
+                nll = -log_probs[indices, shift_labels]
+
+                total_loss += nll.sum().item()
+                total_tokens += len(shift_labels)
 
         avg_loss = total_loss / max(total_tokens, 1)
         return {"perplexity": math.exp(avg_loss)}
@@ -90,9 +91,7 @@ class Evaluator:
         from obliteratus.evaluation.metrics import accuracy as acc_fn
         from obliteratus.evaluation.metrics import f1_score_metric as f1_fn
 
-        model = self.handle.model
         tokenizer = self.handle.tokenizer
-        device = next(model.parameters()).device
 
         ds = self.dataset
         if self.max_samples is not None:
@@ -106,17 +105,16 @@ class Evaluator:
             texts = batch[self.text_column]
             labels = batch[self.label_column]
 
-            encodings = tokenizer(
-                texts,
-                return_tensors="pt",
-                truncation=True,
-                max_length=self.max_length,
-                padding=True,
-            ).to(device)
+            for text in texts:
+                tokens = tokenizer.encode(text)
+                if len(tokens) > self.max_length:
+                    tokens = tokens[:self.max_length]
 
-            outputs = model(**encodings)
-            preds = outputs.logits.argmax(dim=-1).cpu().tolist()
-            all_preds.extend(preds)
+                input_ids = mx.array([tokens])
+                logits, _ = self.handle.forward_with_hidden_states(input_ids)
+                pred = logits[0, -1, :].argmax().item()
+                all_preds.append(pred)
+
             all_labels.extend(labels)
 
         results = {}

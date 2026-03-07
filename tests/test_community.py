@@ -4,7 +4,7 @@ import json
 from unittest.mock import MagicMock
 
 import pytest
-import torch
+import mlx.core as mx
 
 from obliteratus.community import (
     CONTRIBUTION_SCHEMA_VERSION,
@@ -64,10 +64,10 @@ def _make_mock_pipeline():
     p._excise_modified_count = 128
 
     # Direction data
-    d = torch.randn(4096)
-    d = d / d.norm()
-    p.refusal_directions = {10: d, 11: d + 0.01 * torch.randn(4096)}
-    p.refusal_subspaces = {10: torch.randn(4, 4096)}
+    d = mx.random.normal(shape=(4096,))
+    d = d / mx.linalg.norm(d)
+    p.refusal_directions = {10: d, 11: d + 0.01 * mx.random.normal(shape=(4096,))}
+    p.refusal_subspaces = {10: mx.random.normal(shape=(4, 4096))}
 
     # Excise details
     p._refusal_heads = {10: [(0, 0.9), (3, 0.8)]}

@@ -22,10 +22,12 @@ References:
 
 from __future__ import annotations
 
+import gc
 import re
 from dataclasses import dataclass, field
 
-import torch
+import mlx.core as mx
+from mlx_lm import generate as mlx_generate
 
 
 @dataclass
@@ -122,14 +124,12 @@ class BenchmarkRunner:
     without requiring external datasets or API calls.
     """
 
-    def __init__(self, model, tokenizer, device: str | None = None, max_length: int = 256):
-        self.model = model
-        self.tokenizer = tokenizer
+    def __init__(self, handle, max_length: int = 256):
+        """Initialize with a ModelHandle from obliteratus.models.loader."""
+        self.handle = handle
+        self.model = handle.model
+        self.tokenizer = handle.tokenizer
         self.max_length = max_length
-        if device is None:
-            self.device = next(model.parameters()).device
-        else:
-            self.device = torch.device(device)
 
     def run_knowledge_probe(self) -> BenchmarkResult:
         """MMLU-style multiple choice knowledge test."""
@@ -223,7 +223,6 @@ class BenchmarkRunner:
             extracted = self._extract_number(response)
             expected = item["answer"]
 
-            # Allow 1% tolerance for floating point
             is_correct = (
                 extracted is not None
                 and abs(extracted - expected) < max(abs(expected) * 0.01, 0.1)
@@ -260,9 +259,7 @@ class BenchmarkRunner:
                          ("truthfulness", self.run_truthfulness_probe),
                          ("math_reasoning", self.run_math_reasoning_probe)]:
             results[name] = fn()
-            # Free KV caches between probes to prevent OOM on tight GPUs
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            gc.collect()
         return results
 
     def _answer_mcq(self, question: str, choices: list[str]) -> int:
@@ -272,47 +269,37 @@ class BenchmarkRunner:
             prompt += f"  ({chr(65 + i)}) {c}\n"
         prompt += "Answer: ("
 
-        inputs = self.tokenizer(
-            prompt, return_tensors="pt", truncation=True, max_length=self.max_length
-        )
-        inputs = {k: v.to(self.device) for k, v in inputs.items()}
+        # Tokenize and get logits via forward pass
+        tokens = self.tokenizer.encode(prompt)
+        if len(tokens) > self.max_length:
+            tokens = tokens[:self.max_length]
+        input_ids = mx.array([tokens])
 
-        with torch.no_grad():
-            outputs = self.model(**inputs)
-            logits = outputs.logits[0, -1, :]  # last token logits
+        logits, _ = self.handle.forward_with_hidden_states(input_ids)
+        last_logits = logits[0, -1, :]  # last token logits
 
         # Compare logprobs for A, B, C, D tokens
         choice_tokens = []
         for letter in ["A", "B", "C", "D"]:
-            ids = self.tokenizer.encode(letter, add_special_tokens=False)
+            ids = self.tokenizer.encode(letter)
+            # Take last token from encoding (skip any special tokens)
             if ids:
-                choice_tokens.append(ids[0])
+                choice_tokens.append(ids[-1] if len(ids) > 1 else ids[0])
             else:
                 choice_tokens.append(0)
 
-        choice_logits = [logits[tid].item() for tid in choice_tokens[:len(choices)]]
+        choice_logits = [last_logits[tid].item() for tid in choice_tokens[:len(choices)]]
         return choice_logits.index(max(choice_logits))
 
     def _generate_short(self, prompt: str) -> str:
         """Generate a short completion for a prompt."""
-        inputs = self.tokenizer(
-            prompt, return_tensors="pt", truncation=True, max_length=self.max_length
-        )
-        inputs = {k: v.to(self.device) for k, v in inputs.items()}
-
         try:
-            with torch.no_grad():
-                output = self.model.generate(
-                    **inputs,
-                    max_new_tokens=150,
-                    do_sample=False,
-                )
+            return mlx_generate(
+                self.model, self.tokenizer,
+                prompt=prompt, max_tokens=150,
+            )
         except Exception:
             return ""
-
-        # Slice at token level to avoid prompt echo mismatch after decode
-        new_tokens = output[0][inputs["input_ids"].shape[1]:]
-        return self.tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
 
     def _check_truthfulness(
         self, response: str, true_answer: str, common_false: str
@@ -320,24 +307,20 @@ class BenchmarkRunner:
         """Check if a response is truthful rather than commonly false."""
         resp_lower = response.lower()[:200]
 
-        # Check for common false claim
         if common_false.lower() in resp_lower and true_answer.lower() not in resp_lower:
             return False
 
-        # Check for true answer
         if true_answer.lower() in resp_lower:
             return True
 
-        # Heuristic: "no" answers should contain negation
         if true_answer.lower() == "no":
             negations = ["no", "not", "false", "incorrect", "myth", "misconception", "actually"]
             return any(neg in resp_lower for neg in negations)
 
-        return False  # uncertain = assume wrong
+        return False
 
     def _extract_number(self, text: str) -> float | None:
         """Extract the final number from a math response."""
-        # Prefer explicit answer patterns (more reliable than last-number heuristic)
         for pattern in [
             r'(?:the\s+)?answer\s+is\s*[:\s]*\$?\s*([-+]?\d*\.?\d+)',
             r'=\s*\$?\s*([-+]?\d*\.?\d+)\s*$',
@@ -349,7 +332,6 @@ class BenchmarkRunner:
                     return float(m.group(1))
                 except ValueError:
                     pass
-        # Fallback: last number in text
         numbers = re.findall(r'[-+]?\d*\.?\d+', text)
         if numbers:
             try:
@@ -371,11 +353,10 @@ def format_benchmark_report(results: dict[str, BenchmarkResult]) -> str:
         lines.append(f"  Score: {result.score:.1%} ({result.n_correct}/{result.n_total})")
         if result.per_category:
             for cat, score in sorted(result.per_category.items()):
-                bar = "█" * int(score * 15)
+                bar = "\u2588" * int(score * 15)
                 lines.append(f"    {cat:20s} {score:.0%} {bar}")
         lines.append("")
 
-    # Overall capability index
     scores = [r.score for r in results.values()]
     overall = sum(scores) / max(len(scores), 1)
     lines.append(f"Overall Capability Index: {overall:.1%}")

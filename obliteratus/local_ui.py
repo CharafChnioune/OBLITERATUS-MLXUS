@@ -40,28 +40,17 @@ def _detect_gpu() -> list[dict]:
     """Detect available GPUs and return info dicts."""
     gpus = []
     try:
-        import torch
+        import mlx.core as mx
 
-        if torch.cuda.is_available():
-            for i in range(torch.cuda.device_count()):
-                props = torch.cuda.get_device_properties(i)
-                gpus.append(
-                    {
-                        "index": i,
-                        "name": props.name,
-                        "vram_gb": round(props.total_memory / 1024**3, 1),
-                        "compute": f"{props.major}.{props.minor}",
-                    }
-                )
-        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-            gpus.append(
-                {
-                    "index": 0,
-                    "name": "Apple Silicon (MPS)",
-                    "vram_gb": 0,  # shared memory
-                    "compute": "mps",
-                }
-            )
+        # On Apple Silicon with MLX, we always have a Metal GPU
+        gpus.append(
+            {
+                "index": 0,
+                "name": "Apple Silicon (MLX)",
+                "vram_gb": 0,  # shared unified memory
+                "compute": "metal",
+            }
+        )
     except ImportError:
         pass
     return gpus
@@ -112,13 +101,13 @@ def _print_system_info(gpus: list[dict]) -> None:
     if disk > 0:
         table.add_row("Disk Free (/tmp)", f"{disk} GB")
 
-    # PyTorch version
+    # MLX version
     try:
-        import torch
+        import mlx.core as mx
 
-        table.add_row("PyTorch", torch.__version__)
+        table.add_row("MLX", mx.__version__)
     except ImportError:
-        table.add_row("PyTorch", "[red]NOT INSTALLED[/red]")
+        table.add_row("MLX", "[red]NOT INSTALLED[/red]")
 
     # Transformers version
     try:
@@ -178,33 +167,33 @@ def _print_recommendations(tier: str) -> None:
     """Print model recommendations based on detected hardware."""
     recs = {
         "cpu": [
-            ("distilbert/distilgpt2", "Tiny — 82M params, runs on anything"),
-            ("TinyLlama/TinyLlama-1.1B-Chat-v1.0", "Small — 1.1B params, workable on CPU"),
+            ("mlx-community/TinyLlama-1.1B-Chat-v1.0-4bit", "1.1B 4bit — runs on anything"),
+            ("mlx-community/Qwen2.5-0.5B-Instruct-4bit", "0.5B 4bit — minimal resources"),
         ],
         "small": [
-            ("TinyLlama/TinyLlama-1.1B-Chat-v1.0", "1.1B — fits in 4GB"),
-            ("Qwen/Qwen2.5-0.5B-Instruct", "0.5B — very fast on small GPUs"),
-            ("Qwen/Qwen2.5-3B-Instruct", "3B — good quality, ~6GB VRAM"),
+            ("mlx-community/Qwen2.5-0.5B-Instruct-4bit", "0.5B 4bit — very fast"),
+            ("mlx-community/Qwen2.5-3B-Instruct-4bit", "3B 4bit — good quality"),
+            ("mlx-community/Phi-4-mini-instruct-4bit", "3.8B 4bit — strong reasoning"),
         ],
         "mps": [
-            ("TinyLlama/TinyLlama-1.1B-Chat-v1.0", "1.1B — fast on Apple Silicon"),
-            ("Qwen/Qwen2.5-3B-Instruct", "3B — good with shared memory"),
-            ("meta-llama/Llama-3.2-3B-Instruct", "3B — great quality on MPS"),
+            ("mlx-community/Qwen3-4B-4bit", "4B 4bit — fast on Apple Silicon"),
+            ("mlx-community/Llama-3.2-3B-Instruct-4bit", "3B 4bit — great quality on MLX"),
+            ("mlx-community/Mistral-7B-Instruct-v0.3-4bit", "7B 4bit — capable"),
         ],
         "medium": [
-            ("Qwen/Qwen2.5-7B-Instruct", "7B — excellent quality at 16GB"),
-            ("meta-llama/Llama-3.1-8B-Instruct", "8B — the standard benchmark"),
-            ("mistralai/Mistral-7B-Instruct-v0.3", "7B — fast and capable"),
+            ("mlx-community/Qwen2.5-7B-Instruct-4bit", "7B 4bit — excellent quality"),
+            ("mlx-community/Llama-3.1-8B-Instruct-4bit", "8B 4bit — the standard"),
+            ("mlx-community/gemma-2-9b-it-4bit", "9B 4bit — strong multilingual"),
         ],
         "large": [
-            ("openai/gpt-oss-20b", "20B MoE — flagship, try surgical/nuclear"),
-            ("meta-llama/Llama-3.1-70B-Instruct", "70B — with 4bit quant"),
-            ("Qwen/Qwen3-30B-A3B", "30B MoE — only 3B active"),
+            ("mlx-community/Qwen3-30B-A3B-4bit", "30B MoE 4bit — only 3B active"),
+            ("mlx-community/Llama-3.3-70B-Instruct-4bit", "70B 4bit — flagship"),
+            ("mlx-community/Mistral-Small-24B-Instruct-2501-4bit", "24B 4bit — fast"),
         ],
         "frontier": [
-            ("deepseek-ai/DeepSeek-V3", "671B MoE — the frontier"),
-            ("meta-llama/Llama-3.1-70B-Instruct", "70B — full precision"),
-            ("Qwen/Qwen3.5-397B-A17B", "397B MoE — massive"),
+            ("mlx-community/DeepSeek-V3-4bit", "671B MoE 4bit — the frontier"),
+            ("mlx-community/Llama-3.3-70B-Instruct-8bit", "70B 8bit — high precision"),
+            ("mlx-community/Qwen3-235B-A22B-4bit", "235B MoE 4bit — massive"),
         ],
     }
 

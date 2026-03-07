@@ -21,18 +21,9 @@ console = Console()
 def _detect_compute_tier() -> str:
     """Auto-detect the best compute tier based on available hardware."""
     try:
-        import torch
-
-        if torch.cuda.is_available():
-            vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-            if vram_gb >= 20:
-                return "large"
-            elif vram_gb >= 8:
-                return "medium"
-            else:
-                return "small"
-        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-            return "small"  # Apple Silicon — conservative estimate
+        import mlx.core as mx
+        # Apple Silicon with MLX — conservative estimate
+        return "small"
     except ImportError:
         pass
     return "tiny"  # CPU only
@@ -233,18 +224,15 @@ def run_interactive():
     console.print(f"  [bold]Strategies:[/bold] {', '.join(strategy_names)}")
 
     # Step 4: Determine device and dtype
-    device = "cpu"
+    # On MLX, we use unified memory — no device placement needed
+    device = "mlx"
     dtype = model_preset.recommended_dtype
     quantization = None
     try:
-        import torch
-
-        if torch.cuda.is_available():
-            device = "auto"
-        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-            device = "mps"
+        import mlx.core as mx
+        device = "mlx"
     except ImportError:
-        pass
+        device = "cpu"
 
     if model_preset.recommended_quantization and device != "cpu":
         if Confirm.ask(
@@ -313,11 +301,11 @@ def _run_quantized(config, quantization: str):
     """Run ablation with quantized model loading."""
     from obliteratus.runner import run_study
 
-    # Patch the model loading to use bitsandbytes quantization
+    # Patch the model loading to use quantization
     console.print(f"\n[bold yellow]Note:[/bold yellow] Loading with {quantization} quantization...")
-    console.print("  Make sure 'bitsandbytes' is installed: pip install bitsandbytes\n")
+    console.print("  MLX supports quantized models natively.\n")
 
-    # For quantized models, we modify the config device to auto (needed for bitsandbytes)
-    config.model.device = "auto"
+    # For quantized models, we modify the config
+    config.model.device = "mlx"
     config.model.quantization = quantization
     return run_study(config)

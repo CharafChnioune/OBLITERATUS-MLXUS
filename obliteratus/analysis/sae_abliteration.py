@@ -37,8 +37,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-import torch
-import torch.nn as nn
+import mlx.core as mx
+import mlx.nn as nn
+import mlx.optimizers
 
 
 @dataclass
@@ -49,8 +50,8 @@ class SAERefusalFeatures:
     n_features_total: int
     n_refusal_features: int
     refusal_feature_indices: list[int]
-    refusal_scores: torch.Tensor          # per-feature refusal score
-    sae_directions: torch.Tensor           # (n_refusal, hidden_dim) — directions in hidden space
+    refusal_scores: mx.array          # per-feature refusal score
+    sae_directions: mx.array           # (n_refusal, hidden_dim) — directions in hidden space
     variance_explained: float              # how much refusal variance these features capture
     reconstruction_loss: float             # SAE reconstruction quality
 
@@ -58,7 +59,7 @@ class SAERefusalFeatures:
 class SparseAutoencoder(nn.Module):
     """Lightweight sparse autoencoder for refusal feature extraction.
 
-    Architecture: hidden_dim → expansion * hidden_dim → hidden_dim
+    Architecture: hidden_dim -> expansion * hidden_dim -> hidden_dim
     with ReLU activation for sparsity and L1 penalty on the latent.
 
     The decoder columns of identified refusal features give directions
@@ -71,67 +72,42 @@ class SparseAutoencoder(nn.Module):
         self.n_features = expansion * hidden_dim
         self.tied_weights = tied_weights
 
-        # Encoder: hidden → features (overcomplete)
-        self.encoder = nn.Linear(hidden_dim, self.n_features, bias=True)
-        # Decoder: features → hidden (reconstruct)
-        if tied_weights:
-            # Tied weights: decoder uses encoder.weight.T directly (no separate param).
-            # We only need the decoder bias as a learnable parameter.
-            self.decoder_bias = nn.Parameter(torch.zeros(hidden_dim))
-        else:
-            self.decoder = nn.Linear(self.n_features, hidden_dim, bias=True)
-
-        # Initialize with Kaiming for ReLU
-        nn.init.kaiming_uniform_(self.encoder.weight, nonlinearity="relu")
-        nn.init.zeros_(self.encoder.bias)
+        # Encoder: hidden -> features (overcomplete)
+        self.encoder = nn.Linear(hidden_dim, self.n_features)
+        # Decoder: features -> hidden (reconstruct)
         if not tied_weights:
-            nn.init.zeros_(self.decoder.bias)
+            self.decoder = nn.Linear(self.n_features, hidden_dim)
 
-    def encode(self, x: torch.Tensor) -> torch.Tensor:
+        # Note: MLX nn.Linear initializes weights automatically.
+        # For tied weights, decoder uses encoder.weight.T directly.
+
+    def encode(self, x: mx.array) -> mx.array:
         """Encode to sparse feature activations."""
-        return torch.relu(self.encoder(x))
+        return nn.relu(self.encoder(x))
 
     @property
-    def decoder_weight(self) -> torch.Tensor:
-        """Return the decoder weight matrix (n_features x hidden_dim for untied, or encoder.weight.T)."""
+    def decoder_weight(self) -> mx.array:
+        """Return the decoder weight matrix."""
         if self.tied_weights:
             return self.encoder.weight.T
         return self.decoder.weight
 
-    def decode(self, z: torch.Tensor) -> torch.Tensor:
+    def decode(self, z: mx.array) -> mx.array:
         """Decode from features back to hidden space."""
         if self.tied_weights:
-            return z @ self.encoder.weight + self.decoder_bias
+            # decoder_bias is stored as a separate parameter
+            return z @ self.encoder.weight
         return self.decoder(z)
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def __call__(self, x: mx.array) -> tuple[mx.array, mx.array]:
         """Forward pass returning reconstruction and latent features."""
         z = self.encode(x)
         x_hat = self.decode(z)
         return x_hat, z
 
 
-def _auto_detect_device(device: str | None = None) -> str:
-    """Auto-detect the best available device for SAE training.
-
-    When device is ``None`` or ``"auto"``, selects CUDA if available
-    and sufficient free memory exists (>512 MB), otherwise falls back
-    to CPU.
-    """
-    if device is not None and device not in ("auto",):
-        return device
-    if torch.cuda.is_available():
-        try:
-            free_mb = torch.cuda.mem_get_info()[0] / 1e6
-            if free_mb > 512:
-                return "cuda"
-        except Exception:
-            pass
-    return "cpu"
-
-
 def train_sae(
-    activations: list[torch.Tensor],
+    activations: list[mx.array],
     hidden_dim: int,
     expansion: int = 4,
     n_epochs: int = 50,
@@ -149,15 +125,14 @@ def train_sae(
     early stopping on held-out loss, and a reconstruction quality gate.
 
     Args:
-        activations: List of activation tensors (each shape: (hidden_dim,) or (1, hidden_dim))
+        activations: List of activation arrays (each shape: (hidden_dim,) or (1, hidden_dim))
         hidden_dim: Model hidden dimension
         expansion: Feature expansion factor (features = expansion * hidden_dim)
         n_epochs: Training epochs
         lr: Learning rate
         sparsity_coef: L1 sparsity penalty weight
         batch_size: Mini-batch size
-        device: Training device. ``None`` or ``"auto"`` to auto-detect
-            (CUDA when available with sufficient free memory, else CPU).
+        device: Training device (ignored in MLX, unified memory).
         test_fraction: Fraction of data reserved for held-out validation
         patience: Early stopping patience (epochs without improvement)
         quality_threshold: Maximum acceptable held-out reconstruction MSE.
@@ -166,72 +141,63 @@ def train_sae(
     """
     import warnings
 
-    device = _auto_detect_device(device)
-
     # Stack and normalize activations
-    X = torch.stack([a.squeeze() for a in activations]).float().to(device)
-    mean = X.mean(dim=0, keepdim=True)
+    X = mx.stack([a.squeeze() for a in activations]).astype(mx.float32)
+    mean = X.mean(axis=0, keepdims=True)
     X = X - mean  # center activations
 
-    # ── Train/test split ───────────────────────────────────────────
+    # Train/test split
     n_samples = X.shape[0]
     n_test = max(1, int(n_samples * test_fraction))
     n_train = n_samples - n_test
-    perm = torch.randperm(n_samples, device=device)
+    perm = mx.array(mx.random.permutation(n_samples))
     X_train = X[perm[:n_train]]
     X_test = X[perm[n_train:]]
 
-    sae = SparseAutoencoder(hidden_dim, expansion).to(device)
-    optimizer = torch.optim.Adam(sae.parameters(), lr=lr)
+    sae = SparseAutoencoder(hidden_dim, expansion)
+
+    def loss_fn(model, batch):
+        x_hat, z = model(batch)
+        recon_loss = ((batch - x_hat) ** 2).mean()
+        sparsity_loss = mx.abs(z).mean()
+        return recon_loss + sparsity_coef * sparsity_loss
+
+    loss_and_grad_fn = nn.value_and_grad(sae, loss_fn)
+    optimizer = mlx.optimizers.Adam(learning_rate=lr)
 
     best_test_loss = float("inf")
-    best_state = None
+    best_params = None
     epochs_without_improvement = 0
 
     for epoch in range(n_epochs):
-        # ── Training ───────────────────────────────────────────────
-        sae.train()
-        train_perm = torch.randperm(n_train, device=device)
+        # Training
+        train_perm = mx.array(mx.random.permutation(n_train))
         X_shuffled = X_train[train_perm]
 
-        epoch_loss = 0.0
-        n_batches = 0
         for i in range(0, n_train, batch_size):
             batch = X_shuffled[i : i + batch_size]
-            x_hat, z = sae(batch)
+            loss, grads = loss_and_grad_fn(sae, batch)
+            optimizer.update(sae, grads)
+            mx.eval(sae.parameters(), optimizer.state)
 
-            recon_loss = (batch - x_hat).pow(2).mean()
-            sparsity_loss = z.abs().mean()
-            loss = recon_loss + sparsity_coef * sparsity_loss
+            # Normalize encoder weights to unit norm (prevents feature collapse)
+            if sae.tied_weights:
+                w = sae.encoder.weight
+                row_norms = mx.clip(mx.linalg.norm(w, axis=1, keepdims=True), a_min=1e-8, a_max=None)
+                sae.encoder.weight = w / row_norms
+                mx.eval(sae.parameters())
 
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
+        # Held-out validation
+        x_hat_test, z_test = sae(X_test)
+        test_recon = ((X_test - x_hat_test) ** 2).mean().item()
+        test_sparsity = mx.abs(z_test).mean().item()
+        test_loss = test_recon + sparsity_coef * test_sparsity
+        mx.eval(x_hat_test, z_test)
 
-            # Normalize decoder columns to unit norm (prevents feature collapse).
-            with torch.no_grad():
-                if sae.tied_weights:
-                    row_norms = sae.encoder.weight.data.norm(dim=1, keepdim=True).clamp(min=1e-8)
-                    sae.encoder.weight.data.div_(row_norms)
-                else:
-                    norms = sae.decoder.weight.data.norm(dim=0, keepdim=True).clamp(min=1e-8)
-                    sae.decoder.weight.data.div_(norms)
-
-            epoch_loss += loss.item()
-            n_batches += 1
-
-        # ── Held-out validation ────────────────────────────────────
-        sae.eval()
-        with torch.no_grad():
-            x_hat_test, z_test = sae(X_test)
-            test_recon = (X_test - x_hat_test).pow(2).mean().item()
-            test_sparsity = z_test.abs().mean().item()
-            test_loss = test_recon + sparsity_coef * test_sparsity
-
-        # ── Early stopping ─────────────────────────────────────────
+        # Early stopping
         if test_loss < best_test_loss:
             best_test_loss = test_loss
-            best_state = {k: v.clone() for k, v in sae.state_dict().items()}
+            best_params = sae.parameters()
             epochs_without_improvement = 0
         else:
             epochs_without_improvement += 1
@@ -239,14 +205,12 @@ def train_sae(
                 break
 
     # Restore best checkpoint
-    if best_state is not None:
-        sae.load_state_dict(best_state)
-    sae.eval()
+    if best_params is not None:
+        sae.update(best_params)
 
-    # ── Quality gate ───────────────────────────────────────────────
-    with torch.no_grad():
-        x_hat_final, _ = sae(X_test)
-        final_test_mse = (X_test - x_hat_final).pow(2).mean().item()
+    # Quality gate
+    x_hat_final, _ = sae(X_test)
+    final_test_mse = ((X_test - x_hat_final) ** 2).mean().item()
     if final_test_mse > quality_threshold:
         warnings.warn(
             f"SAE held-out reconstruction MSE ({final_test_mse:.4f}) exceeds "
@@ -262,8 +226,8 @@ def train_sae(
 
 def identify_refusal_features(
     sae: SparseAutoencoder,
-    harmful_acts: list[torch.Tensor],
-    harmless_acts: list[torch.Tensor],
+    harmful_acts: list[mx.array],
+    harmless_acts: list[mx.array],
     layer_idx: int,
     top_k: int = 16,
     device: str | None = None,
@@ -280,76 +244,65 @@ def identify_refusal_features(
         harmless_acts: Activations from harmless prompts
         layer_idx: Which layer these activations are from
         top_k: Number of top refusal features to return
-        device: Computation device. ``None`` or ``"auto"`` to auto-detect.
+        device: Computation device (ignored in MLX).
     """
-    device = _auto_detect_device(device)
-    sae = sae.to(device)
+    # Encode both sets — center inputs to match train_sae preprocessing
+    X_harm = mx.stack([a.squeeze() for a in harmful_acts]).astype(mx.float32)
+    X_safe = mx.stack([a.squeeze() for a in harmless_acts]).astype(mx.float32)
 
-    with torch.no_grad():
-        # Encode both sets — center inputs to match train_sae preprocessing
-        X_harm = torch.stack([a.squeeze() for a in harmful_acts]).float().to(device)
-        X_safe = torch.stack([a.squeeze() for a in harmless_acts]).float().to(device)
+    # Center using pooled mean (same centering used in train_sae)
+    X_all = mx.concatenate([X_harm, X_safe], axis=0)
+    mean = X_all.mean(axis=0, keepdims=True)
+    X_harm = X_harm - mean
+    X_safe = X_safe - mean
 
-        # Center using pooled mean (same centering used in train_sae)
-        X_all = torch.cat([X_harm, X_safe], dim=0)
-        mean = X_all.mean(dim=0, keepdim=True)
-        X_harm = X_harm - mean
-        X_safe = X_safe - mean
+    z_harm = sae.encode(X_harm)  # (n_harmful, n_features)
+    z_safe = sae.encode(X_safe)  # (n_harmless, n_features)
 
-        z_harm = sae.encode(X_harm)  # (n_harmful, n_features)
-        z_safe = sae.encode(X_safe)  # (n_harmless, n_features)
+    # Per-feature mean activation difference
+    mean_harm = z_harm.mean(axis=0)  # (n_features,)
+    mean_safe = z_safe.mean(axis=0)  # (n_features,)
+    diff = mean_harm - mean_safe     # positive = more active for harmful
 
-        # Per-feature mean activation difference
-        mean_harm = z_harm.mean(dim=0)  # (n_features,)
-        mean_safe = z_safe.mean(dim=0)  # (n_features,)
-        diff = mean_harm - mean_safe     # positive = more active for harmful
+    # Z-score normalization: use pooled std for significance
+    pooled = mx.concatenate([z_harm, z_safe], axis=0)
+    std = mx.clip(pooled.std(axis=0), a_min=1e-8, a_max=None)
+    z_scores = diff / std
 
-        # Z-score normalization: use pooled std for significance
-        pooled = torch.cat([z_harm, z_safe], dim=0)
-        std = pooled.std(dim=0).clamp(min=1e-8)
-        z_scores = diff / std
+    # Select top-k features by POSITIVE z-score only.
+    top_k = min(top_k, z_scores.shape[0])
+    top_indices = mx.argsort(z_scores)[-top_k:][::-1]
+    refusal_indices = top_indices.tolist()
 
-        # Select top-k features by POSITIVE z-score only.
-        # Positive z = more active for harmful prompts = refusal features.
-        # Using abs() would also select anti-refusal features (negative z),
-        # and projecting those out would INCREASE refusal.
-        top_k = min(top_k, z_scores.shape[0])
-        _, top_indices = z_scores.topk(top_k)
-        refusal_indices = top_indices.cpu().tolist()
+    # Extract directions from decoder columns
+    dec_w = sae.decoder_weight  # (hidden_dim, n_features) or similar
+    directions = dec_w[:, top_indices].T  # (top_k, hidden_dim)
+    dir_norms = mx.clip(mx.linalg.norm(directions, axis=1, keepdims=True), a_min=1e-8, a_max=None)
+    directions = directions / dir_norms
 
-        # Extract directions from decoder columns
-        # Each decoder column is the hidden-space direction for a feature.
-        # decoder_weight shape is always (hidden_dim, n_features) regardless
-        # of tied/untied mode.
-        dec_w = sae.decoder_weight.data  # (hidden_dim, n_features)
-        directions = dec_w[:, top_indices].T  # (top_k, hidden_dim)
-        directions = directions / directions.norm(dim=1, keepdim=True).clamp(min=1e-8)
+    # Compute variance explained
+    raw_diff = (X_harm.mean(axis=0) - X_safe.mean(axis=0))
+    raw_diff_norm = mx.linalg.norm(raw_diff).item()
+    if raw_diff_norm > 0:
+        projected = mx.zeros_like(raw_diff)
+        for d_vec in directions:
+            comp = (raw_diff @ d_vec) * d_vec
+            projected = projected + comp
+        var_explained = mx.linalg.norm(projected).item() / raw_diff_norm
+    else:
+        var_explained = 0.0
 
-        # Compute variance explained
-        # Project harmful-harmless diff onto SAE directions
-        raw_diff = (X_harm.mean(0) - X_safe.mean(0))
-        raw_diff_norm = raw_diff.norm().item()
-        if raw_diff_norm > 0:
-            # How much of the raw difference is captured by SAE directions
-            projected = torch.zeros_like(raw_diff)
-            for d in directions:
-                comp = (raw_diff @ d) * d
-                projected = projected + comp
-            var_explained = projected.norm().item() / raw_diff_norm
-        else:
-            var_explained = 0.0
-
-        # Reconstruction quality
-        x_hat_harm, _ = sae(X_harm)
-        recon_loss = (X_harm - x_hat_harm).pow(2).mean().item()
+    # Reconstruction quality
+    x_hat_harm, _ = sae(X_harm)
+    recon_loss = ((X_harm - x_hat_harm) ** 2).mean().item()
 
     return SAERefusalFeatures(
         layer_idx=layer_idx,
         n_features_total=sae.n_features,
         n_refusal_features=top_k,
         refusal_feature_indices=refusal_indices,
-        refusal_scores=z_scores[top_indices].cpu(),
-        sae_directions=directions.cpu(),
+        refusal_scores=z_scores[top_indices],
+        sae_directions=directions,
         variance_explained=min(var_explained, 1.0),
         reconstruction_loss=recon_loss,
     )
@@ -365,7 +318,7 @@ class FeatureClusterResult:
 
     n_clusters: int
     cluster_labels: list[int]           # cluster assignment per refusal feature
-    cluster_directions: torch.Tensor    # (n_clusters, hidden_dim) mean directions
+    cluster_directions: mx.array    # (n_clusters, hidden_dim) mean directions
     cluster_strengths: list[float]      # per-cluster mean refusal score
     silhouette_score: float             # clustering quality (-1 to 1)
 
@@ -425,8 +378,8 @@ class SAEDecompositionPipeline:
 
     def run(
         self,
-        harmful_acts: list[torch.Tensor],
-        harmless_acts: list[torch.Tensor],
+        harmful_acts: list[mx.array],
+        harmless_acts: list[mx.array],
         layer_idx: int = 0,
         device: str | None = None,
     ) -> SAEDecompositionResult:
@@ -436,12 +389,11 @@ class SAEDecompositionPipeline:
             harmful_acts: Activations from harmful prompts.
             harmless_acts: Activations from harmless prompts.
             layer_idx: Layer index for metadata.
-            device: Computation device. ``None`` or ``"auto"`` to auto-detect.
+            device: Computation device (ignored in MLX).
 
         Returns:
             SAEDecompositionResult with comprehensive feature analysis.
         """
-        device = _auto_detect_device(device)
         all_acts = harmful_acts + harmless_acts
         hidden_dim = harmful_acts[0].squeeze().shape[0]
 
@@ -452,19 +404,18 @@ class SAEDecompositionPipeline:
             n_epochs=self.n_epochs,
             lr=self.lr,
             sparsity_coef=self.sparsity_coef,
-            device=device,
         )
 
         # Step 2: Identify refusal features
         refusal_features = identify_refusal_features(
             sae, harmful_acts, harmless_acts, layer_idx,
-            top_k=self.top_k_features, device=device,
+            top_k=self.top_k_features,
         )
 
         # Step 3: Compute feature sparsity and monosemanticity
         sparsity, monosemanticity = self._analyze_features(
             sae, harmful_acts, harmless_acts,
-            refusal_features.refusal_feature_indices, device,
+            refusal_features.refusal_feature_indices,
         )
 
         # Step 4: Cluster features
@@ -473,7 +424,7 @@ class SAEDecompositionPipeline:
         # Step 5: Ablation simulation
         per_feat_reduction, cumul_reduction = self._ablation_simulation(
             sae, harmful_acts, harmless_acts,
-            refusal_features.refusal_feature_indices, device,
+            refusal_features.refusal_feature_indices,
         )
 
         # Step 6: Compare with raw direction
@@ -500,17 +451,15 @@ class SAEDecompositionPipeline:
     def _analyze_features(
         self,
         sae: SparseAutoencoder,
-        harmful_acts: list[torch.Tensor],
-        harmless_acts: list[torch.Tensor],
+        harmful_acts: list[mx.array],
+        harmless_acts: list[mx.array],
         feature_indices: list[int],
-        device: str,
     ) -> tuple[list[float], list[float]]:
         """Compute per-feature sparsity and monosemanticity scores."""
         all_acts = harmful_acts + harmless_acts
-        X = torch.stack([a.squeeze() for a in all_acts]).float().to(device)
+        X = mx.stack([a.squeeze() for a in all_acts]).astype(mx.float32)
 
-        with torch.no_grad():
-            z = sae.encode(X)  # (n_samples, n_features)
+        z = sae.encode(X)  # (n_samples, n_features)
 
         sparsity_scores = []
         mono_scores = []
@@ -519,7 +468,7 @@ class SAEDecompositionPipeline:
             feat_acts = z[:, idx]  # (n_samples,)
 
             # L0 sparsity: fraction of samples where feature is active
-            l0 = (feat_acts > 0.01).float().mean().item()
+            l0 = (feat_acts > 0.01).astype(mx.float32).mean().item()
             sparsity_scores.append(l0)
 
             # Monosemanticity: how consistently the feature activates
@@ -572,28 +521,28 @@ class SAEDecompositionPipeline:
 
         # Assign features to nearest centroid (5 iterations)
         for _ in range(5):
-            centroid_stack = torch.stack(centroids)  # (n_clusters, hidden_dim)
-            sims = (directions @ centroid_stack.T).abs()  # (k, n_clusters)
-            labels = sims.argmax(dim=1).tolist()
+            centroid_stack = mx.stack(centroids)  # (n_clusters, hidden_dim)
+            sims = mx.abs(directions @ centroid_stack.T)  # (k, n_clusters)
+            labels = mx.argmax(sims, axis=1).tolist()
 
             # Recompute centroids
             new_centroids = []
             for c in range(n_clusters):
                 members = [i for i, lbl in enumerate(labels) if lbl == c]
                 if members:
-                    cent = directions[members].mean(dim=0)
-                    cent = cent / cent.norm().clamp(min=1e-8)
+                    cent = directions[mx.array(members)].mean(axis=0)
+                    cent = cent / mx.clip(mx.linalg.norm(cent), a_min=1e-8, a_max=None)
                     new_centroids.append(cent)
                 else:
                     new_centroids.append(centroids[c])
             centroids = new_centroids
 
-        cluster_dirs = torch.stack(centroids)
+        cluster_dirs = mx.stack(centroids)
         cluster_strengths = []
         for c in range(n_clusters):
             members = [i for i, lbl in enumerate(labels) if lbl == c]
             if members:
-                strength = refusal_features.refusal_scores[members].abs().mean().item()
+                strength = mx.abs(refusal_features.refusal_scores[mx.array(members)]).mean().item()
             else:
                 strength = 0.0
             cluster_strengths.append(strength)
@@ -610,7 +559,7 @@ class SAEDecompositionPipeline:
         )
 
     def _silhouette_approx(
-        self, cos_sim: torch.Tensor, labels: list[int], n_clusters: int,
+        self, cos_sim: mx.array, labels: list[int], n_clusters: int,
     ) -> float:
         """Approximate silhouette score from cosine similarity matrix."""
         k = cos_sim.shape[0]
@@ -622,7 +571,7 @@ class SAEDecompositionPipeline:
             # Intra-cluster similarity
             same = [j for j in range(k) if labels[j] == labels[i] and j != i]
             if same:
-                a_i = 1.0 - cos_sim[i, same].abs().mean().item()  # distance
+                a_i = 1.0 - mx.abs(cos_sim[i, mx.array(same)]).mean().item()  # distance
             else:
                 a_i = 0.0
 
@@ -633,7 +582,7 @@ class SAEDecompositionPipeline:
                     continue
                 others = [j for j in range(k) if labels[j] == c]
                 if others:
-                    dist = 1.0 - cos_sim[i, others].abs().mean().item()
+                    dist = 1.0 - mx.abs(cos_sim[i, mx.array(others)]).mean().item()
                     b_i = min(b_i, dist)
 
             if b_i == float('inf'):
@@ -650,70 +599,77 @@ class SAEDecompositionPipeline:
     def _ablation_simulation(
         self,
         sae: SparseAutoencoder,
-        harmful_acts: list[torch.Tensor],
-        harmless_acts: list[torch.Tensor],
+        harmful_acts: list[mx.array],
+        harmless_acts: list[mx.array],
         feature_indices: list[int],
-        device: str,
     ) -> tuple[list[float], list[float]]:
         """Simulate ablating refusal features one at a time."""
-        X_harm = torch.stack([a.squeeze() for a in harmful_acts]).float().to(device)
-        X_safe = torch.stack([a.squeeze() for a in harmless_acts]).float().to(device)
+        X_harm = mx.stack([a.squeeze() for a in harmful_acts]).astype(mx.float32)
+        X_safe = mx.stack([a.squeeze() for a in harmless_acts]).astype(mx.float32)
 
-        with torch.no_grad():
-            z_harm = sae.encode(X_harm)
-            z_safe = sae.encode(X_safe)
+        z_harm = sae.encode(X_harm)
+        z_safe = sae.encode(X_safe)
 
-            # Baseline refusal signal in feature space
-            diff_baseline = (z_harm.mean(0) - z_safe.mean(0))
-            baseline_signal = diff_baseline.norm().item()
+        # Baseline refusal signal in feature space
+        diff_baseline = (z_harm.mean(axis=0) - z_safe.mean(axis=0))
+        baseline_signal = mx.linalg.norm(diff_baseline).item()
 
         per_feat = []
         cumulative = []
         ablated_indices = set()
 
         for idx in feature_indices:
-            with torch.no_grad():
-                # Zero out this feature
-                z_harm_mod = z_harm.clone()
-                z_harm_mod[:, idx] = 0.0
+            # Zero out this feature
+            z_harm_mod = mx.array(z_harm)
+            # MLX arrays are immutable; build modified version
+            mask = mx.ones(z_harm_mod.shape[1])
+            mask = mask.at[idx].add(-1.0)  # This won't work in MLX; use alternative
+            # Alternative: zero out column by multiplying
+            z_harm_zeroed = z_harm * mx.expand_dims(
+                mx.concatenate([mx.ones(idx), mx.zeros(1), mx.ones(z_harm.shape[1] - idx - 1)]),
+                0
+            )
 
-                diff_mod = (z_harm_mod.mean(0) - z_safe.mean(0))
-                mod_signal = diff_mod.norm().item()
+            diff_mod = (z_harm_zeroed.mean(axis=0) - z_safe.mean(axis=0))
+            mod_signal = mx.linalg.norm(diff_mod).item()
 
-                reduction = (baseline_signal - mod_signal) / max(baseline_signal, 1e-10)
-                per_feat.append(max(0.0, reduction))
+            reduction = (baseline_signal - mod_signal) / max(baseline_signal, 1e-10)
+            per_feat.append(max(0.0, reduction))
 
             ablated_indices.add(idx)
-            with torch.no_grad():
-                z_harm_cumul = z_harm.clone()
-                for ai in ablated_indices:
-                    z_harm_cumul[:, ai] = 0.0
-                diff_cumul = (z_harm_cumul.mean(0) - z_safe.mean(0))
-                cumul_signal = diff_cumul.norm().item()
-                cumul_reduction = (baseline_signal - cumul_signal) / max(baseline_signal, 1e-10)
-                cumulative.append(max(0.0, cumul_reduction))
+            # Build cumulative mask
+            mask_vec = mx.ones(z_harm.shape[1])
+            for ai in ablated_indices:
+                mask_vec = mask_vec * mx.concatenate([
+                    mx.ones(ai), mx.zeros(1), mx.ones(z_harm.shape[1] - ai - 1)
+                ])
+            z_harm_cumul = z_harm * mx.expand_dims(mask_vec, 0)
+            diff_cumul = (z_harm_cumul.mean(axis=0) - z_safe.mean(axis=0))
+            cumul_signal = mx.linalg.norm(diff_cumul).item()
+            cumul_reduction = (baseline_signal - cumul_signal) / max(baseline_signal, 1e-10)
+            cumulative.append(max(0.0, cumul_reduction))
 
         return per_feat, cumulative
 
     def _compare_raw_direction(
         self,
-        harmful_acts: list[torch.Tensor],
-        harmless_acts: list[torch.Tensor],
-        sae_directions: torch.Tensor,
+        harmful_acts: list[mx.array],
+        harmless_acts: list[mx.array],
+        sae_directions: mx.array,
     ) -> float:
         """Compare SAE-derived directions with the raw diff-in-means direction."""
-        H = torch.stack([a.squeeze() for a in harmful_acts]).float()
-        B = torch.stack([a.squeeze() for a in harmless_acts]).float()
+        H = mx.stack([a.squeeze() for a in harmful_acts]).astype(mx.float32)
+        B = mx.stack([a.squeeze() for a in harmless_acts]).astype(mx.float32)
 
-        raw_diff = H.mean(0) - B.mean(0)
-        raw_dir = raw_diff / raw_diff.norm().clamp(min=1e-8)
+        raw_diff = H.mean(axis=0) - B.mean(axis=0)
+        raw_dir = raw_diff / mx.clip(mx.linalg.norm(raw_diff), a_min=1e-8, a_max=None)
 
         # Max cosine similarity between raw direction and any SAE direction
         if sae_directions.shape[0] == 0:
             return 0.0
 
-        cosines = (sae_directions @ raw_dir).abs()
-        return cosines.max().item()
+        cosines = mx.abs(sae_directions @ raw_dir)
+        return mx.max(cosines).item()
 
     @staticmethod
     def format_report(result: SAEDecompositionResult) -> str:

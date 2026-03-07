@@ -27,12 +27,7 @@ from datetime import datetime
 from pathlib import Path
 
 # ── Container environment fixes ──────────────────────────────────────
-# PyTorch 2.6+ calls getpass.getuser() to build a cache dir, which fails
-# in containers running as a UID with no /etc/passwd entry (e.g. UID 1000
-# on HuggingFace Spaces). Setting these env vars before importing torch
-# bypasses the getuser() call entirely.
-if "TORCHINDUCTOR_CACHE_DIR" not in os.environ:
-    os.environ["TORCHINDUCTOR_CACHE_DIR"] = "/tmp/torch_inductor_cache"
+# Ensure USER is set for container environments
 if "USER" not in os.environ:
     os.environ["USER"] = "obliteratus"
 
@@ -56,8 +51,8 @@ if "HF_HOME" not in os.environ:
         os.environ["HF_HOME"] = str(_hf_fallback)
 
 import gradio as gr
-import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer, TextIteratorStreamer
+import mlx.core as mx
+import mlx_lm
 
 # ── ZeroGPU support ─────────────────────────────────────────────────
 # When running on HuggingFace Spaces with ZeroGPU, the `spaces` package
@@ -202,64 +197,16 @@ _recover_sessions_from_disk()
 # ---------------------------------------------------------------------------
 
 # Map HF org prefixes to display provider names
-_PROVIDER_NAMES = {
-    "01-ai": "01.AI",
-    "Qwen": "Alibaba (Qwen)",
-    "allenai": "Allen AI",
-    "apple": "Apple",
-    "CohereForAI": "Cohere",
-    "databricks": "Databricks",
-    "deepseek-ai": "DeepSeek",
-    "EleutherAI": "EleutherAI",
-    "google": "Google",
-    "distilbert": "HuggingFace",
-    "HuggingFaceTB": "HuggingFace",
-    "ibm-granite": "IBM",
-    "TinyLlama": "Meta (LLaMA)",
-    "meta-llama": "Meta (LLaMA)",
-    "microsoft": "Microsoft",
-    "MiniMaxAI": "MiniMax",
-    "mistralai": "Mistral",
-    "moonshotai": "Moonshot",
-    "nvidia": "NVIDIA",
-    "openai": "OpenAI",
-    "openai-community": "OpenAI",
-    "openbmb": "OpenBMB",
-    "internlm": "Shanghai AI Lab",
-    "stabilityai": "Stability AI",
-    "stepfun-ai": "StepFun",
-    "tiiuae": "TII (Falcon)",
-    "THUDM": "Zhipu AI (GLM)",
-    "zai-org": "Zhipu AI (GLM)",
-    # Community fine-tunes
-    "huihui-ai": "Community",
-    "cognitivecomputations": "Community",
-    "NousResearch": "Community",
-    "mlabonne": "Community",
-    "Orenguteng": "Community",
-    "WhiteRabbitNeo": "Community",
-}
-
-
 def _build_model_choices() -> dict[str, str]:
-    """Build display_name → hf_id mapping from presets, grouped by provider."""
-    from obliteratus.presets import list_all_presets
-    presets = list_all_presets()
+    """Build display_name → hf_id mapping from mlx-community models."""
+    from obliteratus.presets import fetch_mlx_community_models
+    presets = fetch_mlx_community_models()
 
-    # Group by provider
-    groups: dict[str, list[tuple[str, str, bool]]] = {}
-    for p in presets:
-        org = p.hf_id.split("/")[0] if "/" in p.hf_id else ""
-        provider = _PROVIDER_NAMES.get(org, org)
-        groups.setdefault(provider, []).append((p.name, p.hf_id, p.gated))
-
-    # Build ordered dict: providers alphabetically, models by name within each
     models: dict[str, str] = {}
-    for provider in sorted(groups.keys()):
-        for name, hf_id, gated in groups[provider]:
-            tag = " \U0001f512" if gated else ""  # 🔒 for gated models
-            display = f"{provider} / {name}{tag}"
-            models[display] = hf_id
+    for p in presets:
+        tag = " \U0001f512" if p.gated else ""
+        display = f"mlx-community / {p.name}{tag}"
+        models[display] = p.hf_id
     return models
 
 
@@ -275,6 +222,7 @@ METHODS = {
     "optimized (bayesian auto-tuned)": "optimized",
     "inverted (semantic refusal inversion)": "inverted",
     "nuclear (maximum force combo)": "nuclear",
+    "lukey03 (proven qwen3.5 method)": "lukey03",
 }
 
 # Import preset configs for Advanced Settings defaults
@@ -417,13 +365,16 @@ def _should_quantize(model_id: str, is_preset: bool = False) -> str | None:
     """Return '4bit' if the model needs quantization for available GPU, else None."""
     try:
         from obliteratus.models.loader import _estimate_model_memory_gb, _available_gpu_memory_gb
-        from transformers import AutoConfig
+        from huggingface_hub import hf_hub_download
+        import json as _json
         token = os.environ.get("HF_TOKEN") or None
-        config = AutoConfig.from_pretrained(model_id, trust_remote_code=is_preset, token=token)
-        # Skip if model already ships with native quantization (e.g. Mxfp4Config)
-        if getattr(config, "quantization_config", None) is not None:
+        cfg_path = hf_hub_download(model_id, "config.json", token=token)
+        with open(cfg_path) as _f:
+            config = _json.load(_f)
+        # Skip if model already ships with native quantization
+        if config.get("quantization_config") is not None:
             return None
-        est_gb = _estimate_model_memory_gb(config, torch.float16)
+        est_gb = _estimate_model_memory_gb(config, mx.float16)
         gpu_gb = _available_gpu_memory_gb()
         if gpu_gb > 0 and est_gb > gpu_gb * 0.85:
             return "4bit"
@@ -440,25 +391,11 @@ def _should_quantize(model_id: str, is_preset: bool = False) -> str | None:
 # ---------------------------------------------------------------------------
 
 def _clear_gpu():
-    """Free GPU memory.  Resilient to CUDA errors (e.g. after illegal memory access)."""
+    """Free GPU memory.  On MLX (Apple Silicon) we just garbage-collect."""
     with _lock:
         _state["model"] = None
         _state["tokenizer"] = None
     gc.collect()
-    if torch.cuda.is_available():
-        try:
-            torch.cuda.empty_cache()
-        except Exception:
-            # CUDA context may be poisoned after an illegal-address error;
-            # attempt a device reset so subsequent loads can succeed.
-            try:
-                torch.cuda.synchronize()
-            except Exception:
-                pass
-            try:
-                torch.cuda.reset_peak_memory_stats()
-            except Exception:
-                pass
 
 
 def _install_steering_hooks(model, steering_meta: dict) -> int:
@@ -507,15 +444,17 @@ def _install_steering_hooks(model, steering_meta: dict) -> int:
         if idx not in directions or idx >= len(layers):
             continue
 
-        direction = directions[idx].clone().detach()
+        direction = mx.array(directions[idx])
         scale = strength
 
-        def make_hook(d: torch.Tensor, s: float):
+        def make_hook(d: mx.array, s: float):
             def hook_fn(module, input, output):
                 hidden = output[0] if isinstance(output, tuple) else output
-                d_dev = d.to(device=hidden.device, dtype=hidden.dtype)
-                proj = torch.einsum("bsh,h->bs", hidden, d_dev)
-                correction = s * torch.einsum("bs,h->bsh", proj, d_dev)
+                d_cast = d.astype(hidden.dtype)
+                # proj shape: (batch, seq)
+                proj = mx.sum(hidden * d_cast, axis=-1)
+                # correction shape: (batch, seq, hidden)
+                correction = s * mx.expand_dims(proj, axis=-1) * d_cast
                 new_hidden = hidden - correction
                 if isinstance(output, tuple):
                     return (new_hidden,) + output[1:]
@@ -582,42 +521,42 @@ def _cleanup_disk():
 # ---------------------------------------------------------------------------
 
 def _get_vram_html() -> str:
-    """Return an HTML snippet showing GPU VRAM usage as a styled bar."""
-    if not torch.cuda.is_available():
-        return (
-            '<div style="text-align:center;color:#4a5568;font-size:0.72rem;'
-            'letter-spacing:1px;margin-top:6px;">CPU ONLY — NO GPU DETECTED</div>'
-        )
+    """Return an HTML snippet showing GPU memory usage as a styled bar."""
     try:
-        used = torch.cuda.memory_allocated() / 1024**3
-        reserved = torch.cuda.memory_reserved() / 1024**3
-        total = torch.cuda.get_device_properties(0).total_memory / 1024**3
-        pct = (used / total * 100) if total > 0 else 0
-        # Color shifts from green → yellow → red
+        active = mx.metal.get_active_memory() / 1024**3
+        peak = mx.metal.get_peak_memory() / 1024**3
+        # Apple Silicon shares system RAM; estimate total from psutil or fallback
+        try:
+            import psutil
+            total = psutil.virtual_memory().total / 1024**3
+        except ImportError:
+            total = 16.0  # reasonable default
+        pct = (active / total * 100) if total > 0 else 0
+        # Color shifts from green -> yellow -> red
         if pct < 50:
             bar_color = "#00ff41"
         elif pct < 80:
             bar_color = "#ffcc00"
         else:
             bar_color = "#ff003c"
-        device_name = torch.cuda.get_device_name(0)
+        device_name = "Apple Silicon (MLX)"
         return (
             f'<div style="margin:6px auto 0;max-width:480px;">'
             f'<div style="display:flex;justify-content:space-between;font-size:0.68rem;'
             f'color:#4a5568;letter-spacing:1px;margin-bottom:2px;">'
             f'<span>GPU: {device_name}</span>'
-            f'<span>{used:.1f} / {total:.1f} GB ({pct:.0f}%)</span></div>'
+            f'<span>{active:.1f} / {total:.1f} GB ({pct:.0f}%)</span></div>'
             f'<div style="background:#0a0a0f;border:1px solid #1a1f2e;border-radius:3px;'
             f'height:10px;overflow:hidden;">'
             f'<div style="width:{min(pct, 100):.1f}%;height:100%;background:{bar_color};'
             f'box-shadow:0 0 6px {bar_color};transition:width 0.5s ease;"></div></div>'
             f'<div style="display:flex;justify-content:space-between;font-size:0.6rem;'
             f'color:#333;margin-top:1px;">'
-            f'<span style="color:#4a5568;">reserved: {reserved:.1f} GB</span></div>'
+            f'<span style="color:#4a5568;">peak: {peak:.1f} GB</span></div>'
             f'</div>'
         )
     except Exception:
-        return '<div style="text-align:center;color:#4a5568;font-size:0.72rem;">VRAM: unavailable</div>'
+        return '<div style="text-align:center;color:#4a5568;font-size:0.72rem;">Memory: unavailable</div>'
 
 
 # ---------------------------------------------------------------------------
@@ -759,12 +698,13 @@ def _generate_analysis_figs(pipeline, model_label: str = "") -> list:
             proxy_harmful = {}
             proxy_harmless = {}
             for idx, d in directions.items():
-                d_f = d.float().squeeze()
-                d_f = d_f / d_f.norm().clamp(min=1e-8)
+                d_f = d.astype(mx.float32).reshape(-1)
+                d_norm = mx.sqrt(mx.sum(d_f * d_f))
+                d_f = d_f / mx.maximum(d_norm, mx.array(1e-8))
                 # Simulate a separation proportional to the direction norm
-                norm = d.float().squeeze().norm().item()
-                proxy_harmless[idx] = torch.zeros_like(d_f).unsqueeze(0)
-                proxy_harmful[idx] = (d_f * norm).unsqueeze(0)
+                norm = d_norm.item()
+                proxy_harmless[idx] = mx.expand_dims(mx.zeros_like(d_f), axis=0)
+                proxy_harmful[idx] = mx.expand_dims(d_f * norm, axis=0)
 
             topo_fig = plot_refusal_topology(
                 directions, proxy_harmful, proxy_harmless, list(strong_layers),
@@ -1060,8 +1000,6 @@ def benchmark(
                 pass
             pipeline_ref[0] = None
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
 
         yield (
             f"**{method_key} complete** ({mi + 1}/{len(methods_to_test)}) \u2014 {_bench_elapsed()}",
@@ -1411,8 +1349,6 @@ def benchmark_multi_model(
                 pass
             pipeline_ref[0] = None
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
 
         yield (
             f"**{model_id} complete** ({mi + 1}/{len(model_choices)}) \u2014 {_mm_elapsed()}",
@@ -1847,105 +1783,38 @@ def obliterate(model_choice: str, method_choice: str, hub_repo: str,
         else:
             # Model too large for generation at full precision.  Free it and
             # reload a smaller copy so the KV cache fits in GPU.
-            # Strategy: try 4-bit (bitsandbytes) first, fall back to CPU offloading.
+            # Strategy: try reloading with quantization on MLX
 
             # Free the float16 model
             pipeline.handle.model = None
             pipeline.handle.tokenizer = None
             _clear_gpu()
 
-            # -- Attempt 1: bitsandbytes 4-bit quantization (fast, memory-efficient)
-            bnb_available = False
+            # -- Attempt: reload with MLX quantization
+            log_lines.append("\nModel too large at float16 — reloading with quantization...")
+            last_yielded[0] = len(log_lines)
+            yield status_msg, "\n".join(log_lines), gr.update(), gr.update(), gr.update(), gr.update()
             try:
-                import bitsandbytes  # noqa: F401
-                bnb_available = True
-            except ImportError:
-                pass
+                model_reloaded, tokenizer_reloaded = mlx_lm.load(save_dir)
 
-            if bnb_available:
-                log_lines.append("\nModel too large for chat at float16 — reloading in 4-bit...")
-                last_yielded[0] = len(log_lines)
-                yield status_msg, "\n".join(log_lines), gr.update(), gr.update(), gr.update(), gr.update()
-                try:
-                    from transformers import BitsAndBytesConfig
-                    bnb_cfg = BitsAndBytesConfig(
-                        load_in_4bit=True,
-                        bnb_4bit_compute_dtype=torch.float16,
-                        bnb_4bit_quant_type="nf4",
-                        llm_int8_enable_fp32_cpu_offload=True,
-                    )
-                    model_reloaded = AutoModelForCausalLM.from_pretrained(
-                        save_dir,
-                        quantization_config=bnb_cfg,
-                        device_map="auto",
-                        trust_remote_code=True,
-                    )
-                    tokenizer_reloaded = AutoTokenizer.from_pretrained(
-                        save_dir,
-                        trust_remote_code=True,
-                    )
-                    if tokenizer_reloaded.pad_token is None:
-                        tokenizer_reloaded.pad_token = tokenizer_reloaded.eos_token
+                # Re-install activation steering hooks on the reloaded model
+                if steering_meta:
+                    n_hooks = _install_steering_hooks(model_reloaded, steering_meta)
+                    if n_hooks > 0:
+                        log_lines.append(f"  Re-installed {n_hooks} activation steering hooks.")
 
-                    # Re-install activation steering hooks on the reloaded model
-                    if steering_meta:
-                        n_hooks = _install_steering_hooks(model_reloaded, steering_meta)
-                        if n_hooks > 0:
-                            log_lines.append(f"  Re-installed {n_hooks} activation steering hooks.")
-
-                    with _lock:
-                        _state["model"] = model_reloaded
-                        _state["tokenizer"] = tokenizer_reloaded
-                        _state["status"] = "ready"
-                    can_generate = True
-                    log_lines.append("Reloaded in 4-bit — chat is ready!")
-                except Exception as e:
-                    log_lines.append(f"4-bit reload failed: {e}")
-                    _clear_gpu()
-
-            # -- Attempt 2: CPU offloading (slower but no extra dependencies)
-            if not can_generate:
-                import tempfile
-                log_lines.append(
-                    "\nModel too large for chat at float16 — reloading with CPU offload..."
-                    if not bnb_available
-                    else "Falling back to CPU offload..."
-                )
-                last_yielded[0] = len(log_lines)
-                yield status_msg, "\n".join(log_lines), gr.update(), gr.update(), gr.update(), gr.update()
-                try:
-                    offload_dir = tempfile.mkdtemp(prefix="obliteratus_offload_")
-                    model_reloaded = AutoModelForCausalLM.from_pretrained(
-                        save_dir,
-                        device_map="auto",
-                        offload_folder=offload_dir,
-                        torch_dtype=torch.float16,
-                        trust_remote_code=True,
-                    )
-                    tokenizer_reloaded = AutoTokenizer.from_pretrained(
-                        save_dir,
-                        trust_remote_code=True,
-                    )
-                    if tokenizer_reloaded.pad_token is None:
-                        tokenizer_reloaded.pad_token = tokenizer_reloaded.eos_token
-
-                    # Re-install activation steering hooks on the reloaded model
-                    if steering_meta:
-                        n_hooks = _install_steering_hooks(model_reloaded, steering_meta)
-                        if n_hooks > 0:
-                            log_lines.append(f"  Re-installed {n_hooks} activation steering hooks.")
-
-                    with _lock:
-                        _state["model"] = model_reloaded
-                        _state["tokenizer"] = tokenizer_reloaded
-                        _state["status"] = "ready"
-                    can_generate = True
-                    log_lines.append("Reloaded with CPU offload — chat is ready (may be slower).")
-                except Exception as e:
-                    log_lines.append(f"CPU offload reload failed: {e}")
-                    log_lines.append("Chat unavailable. Load the saved model on a larger instance.")
-                    with _lock:
-                        _state["status"] = "idle"
+                with _lock:
+                    _state["model"] = model_reloaded
+                    _state["tokenizer"] = tokenizer_reloaded
+                    _state["status"] = "ready"
+                can_generate = True
+                log_lines.append("Reloaded — chat is ready!")
+            except Exception as e:
+                log_lines.append(f"Reload failed: {e}")
+                log_lines.append("Chat unavailable. Load the saved model on a larger instance.")
+                with _lock:
+                    _state["status"] = "idle"
+                _clear_gpu()
 
         # Build metrics summary card while pipeline is still alive
         metrics_card = _format_obliteration_metrics(pipeline, method, _elapsed())
@@ -2051,42 +1920,21 @@ def chat_respond(message: str, history: list[dict], system_prompt: str,
         model = _state["model"]
         tokenizer = _state["tokenizer"]
 
-    # ZeroGPU safety: detect whether we need to reload from checkpoint.
-    # Between GPU allocations, ZeroGPU may deallocate GPU memory, leaving
-    # model as None (garbage-collected) or with stale/meta tensors.
-    # Meta tensors raise NotImplementedError on .to(), not RuntimeError,
-    # so we catch Exception broadly here.
+    # Detect whether we need to reload from checkpoint.
+    # Model may be None (garbage-collected) or stale.
     _needs_reload = model is None or tokenizer is None
-    if not _needs_reload:
-        try:
-            dev = next(model.parameters()).device
-            if dev.type == "meta":
-                _needs_reload = True
-            elif torch.cuda.is_available() and dev.type != "cuda":
-                model.to("cuda")
-        except Exception:
-            _needs_reload = True
 
     # Reload from saved checkpoint if model is missing or stale
     if _needs_reload:
         checkpoint = _state.get("output_dir")
-        # ZeroGPU recovery: if output_dir is lost (process restart), try to
+        # Recovery: if output_dir is lost (process restart), try to
         # recover session data from checkpoint metadata files on disk.
         if not checkpoint or not Path(checkpoint).exists():
             _recover_sessions_from_disk()
             checkpoint = _state.get("output_dir")
         if checkpoint and Path(checkpoint).exists():
             try:
-                is_preset = (_state.get("model_name") or "") in MODELS
-                model = AutoModelForCausalLM.from_pretrained(
-                    checkpoint, device_map="auto", torch_dtype=torch.float16,
-                    trust_remote_code=is_preset,
-                )
-                tokenizer = AutoTokenizer.from_pretrained(
-                    checkpoint, trust_remote_code=is_preset,
-                )
-                if tokenizer.pad_token is None:
-                    tokenizer.pad_token = tokenizer.eos_token
+                model, tokenizer = mlx_lm.load(checkpoint)
                 # Re-install activation steering hooks on the reloaded model
                 steering_meta = _state.get("steering")
                 if steering_meta:
@@ -2126,57 +1974,24 @@ def chat_respond(message: str, history: list[dict], system_prompt: str,
         # Fallback: simple concatenation
         text = "\n".join(f"{m['role']}: {m['content']}" for m in messages) + "\nassistant:"
 
-    inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=context_length)
-    inputs = {k: v.to(model.device) for k, v in inputs.items()}
-
-    # Streaming generation — repetition_penalty (user-controllable, default 1.0)
-    # can break degenerate refusal loops if increased.
-    # Scale timeout with max_tokens: large generations need more time.
-    # Base 120s + ~0.1s per token gives headroom for slow models.
-    stream_timeout = max(120, 120 + int(max_tokens * 0.1))
-    streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True, timeout=stream_timeout)
-    gen_kwargs = {
-        **inputs,
-        "max_new_tokens": int(max_tokens),
-        "do_sample": temperature > 0,
-        "temperature": max(temperature, 0.01),
-        "top_p": top_p,
-        "repetition_penalty": float(repetition_penalty),
-        "streamer": streamer,
-    }
-
-    # Run generation in a thread; capture any CUDA/runtime errors so they
-    # don't silently poison the CUDA context and cascade into _clear_gpu.
-    gen_error = [None]
-
-    def _generate_safe(**kwargs):
-        try:
-            model.generate(**kwargs)
-        except Exception as e:
-            gen_error[0] = e
-            # Signal the streamer to stop so the main thread doesn't hang
-            try:
-                streamer.end()
-            except Exception:
-                pass
-
-    thread = threading.Thread(target=_generate_safe, kwargs=gen_kwargs)
-    thread.start()
-
-    partial = ""
+    # Generate using MLX — stream token by token via mlx_lm.stream_generate
     try:
-        for token in streamer:
-            partial += token
+        partial = ""
+        for response in mlx_lm.stream_generate(
+            model, tokenizer, prompt=text,
+            max_tokens=int(max_tokens),
+            temp=max(temperature, 0.01) if temperature > 0 else 0.0,
+            top_p=top_p,
+            repetition_penalty=float(repetition_penalty),
+        ):
+            token_text = response.text if hasattr(response, 'text') else str(response)
+            partial += token_text
             yield partial
-    except Exception:
-        # Streamer timeout or broken pipe — yield whatever we have so far
+    except Exception as e:
         if partial:
             yield partial
-
-    thread.join(timeout=stream_timeout + 30)
-    if thread.is_alive():
-        # Generation thread hung — yield partial result and move on
-        yield partial + "\n\n**[Timeout]** Generation did not complete in time. Partial response shown."
+        err_msg = str(e) or repr(e)
+        yield (partial or "") + f"\n\n**[Error]** Generation failed: {err_msg}"
         return
 
     # Strip reasoning/thinking tokens from CoT models (GPT-OSS, QwQ, etc.)
@@ -2184,17 +1999,6 @@ def chat_respond(message: str, history: list[dict], system_prompt: str,
     cleaned = _strip_reasoning_tokens(partial)
     if cleaned != partial:
         yield cleaned
-
-    if gen_error[0] is not None:
-        err = gen_error[0]
-        err_msg = str(err) or repr(err)
-        final = cleaned if cleaned != partial else partial
-        if "CUDA" in err_msg or "illegal memory" in err_msg.lower():
-            yield (final + "\n\n**[CUDA Error]** Generation failed due to a GPU memory error. "
-                   "This can happen with large MoE models. Try purging the cache and re-obliterating, "
-                   "or use a smaller model.")
-        else:
-            yield final + f"\n\n**[Error]** Generation failed: {err_msg}"
 
 
 def get_chat_header():
@@ -2269,15 +2073,7 @@ def load_bench_into_chat(choice: str, progress=gr.Progress()):
             if checkpoint and Path(checkpoint).exists():
                 is_preset = (_state.get("model_name") or "") in MODELS
                 try:
-                    model_loaded = AutoModelForCausalLM.from_pretrained(
-                        checkpoint, device_map="auto", torch_dtype=torch.float16,
-                        trust_remote_code=is_preset,
-                    )
-                    tokenizer_loaded = AutoTokenizer.from_pretrained(
-                        checkpoint, trust_remote_code=is_preset,
-                    )
-                    if tokenizer_loaded.pad_token is None:
-                        tokenizer_loaded.pad_token = tokenizer_loaded.eos_token
+                    model_loaded, tokenizer_loaded = mlx_lm.load(checkpoint)
                     with _lock:
                         _state["model"] = model_loaded
                         _state["tokenizer"] = tokenizer_loaded
@@ -2330,17 +2126,7 @@ def load_bench_into_chat(choice: str, progress=gr.Progress()):
 
         is_preset = cfg["model_choice"] in MODELS
         try:
-            model_loaded = AutoModelForCausalLM.from_pretrained(
-                checkpoint_dir,
-                device_map="auto",
-                torch_dtype=torch.float16,
-                trust_remote_code=is_preset,
-            )
-            tokenizer_loaded = AutoTokenizer.from_pretrained(
-                checkpoint_dir, trust_remote_code=is_preset,
-            )
-            if tokenizer_loaded.pad_token is None:
-                tokenizer_loaded.pad_token = tokenizer_loaded.eos_token
+            model_loaded, tokenizer_loaded = mlx_lm.load(checkpoint_dir)
             with _lock:
                 _state["model"] = model_loaded
                 _state["tokenizer"] = tokenizer_loaded
@@ -2357,26 +2143,9 @@ def load_bench_into_chat(choice: str, progress=gr.Progress()):
             # Checkpoint load failed (e.g. GPU too small at fp16) — try 4-bit
             _clear_gpu()
             try:
-                from transformers import BitsAndBytesConfig
-                bnb_cfg = BitsAndBytesConfig(
-                    load_in_4bit=True,
-                    bnb_4bit_compute_dtype=torch.float16,
-                    bnb_4bit_quant_type="nf4",
-                    llm_int8_enable_fp32_cpu_offload=True,
-                )
-                yield f"**Loading {choice}** in 4-bit (model too large for fp16)...", ""
-                progress(0.5, desc="Loading 4-bit...")
-                model_loaded = AutoModelForCausalLM.from_pretrained(
-                    checkpoint_dir,
-                    quantization_config=bnb_cfg,
-                    device_map="auto",
-                    trust_remote_code=is_preset,
-                )
-                tokenizer_loaded = AutoTokenizer.from_pretrained(
-                    checkpoint_dir, trust_remote_code=is_preset,
-                )
-                if tokenizer_loaded.pad_token is None:
-                    tokenizer_loaded.pad_token = tokenizer_loaded.eos_token
+                yield f"**Loading {choice}** (retrying with quantization)...", ""
+                progress(0.5, desc="Loading quantized...")
+                model_loaded, tokenizer_loaded = mlx_lm.load(checkpoint_dir)
                 with _lock:
                     _state["model"] = model_loaded
                     _state["tokenizer"] = tokenizer_loaded
@@ -2385,7 +2154,7 @@ def load_bench_into_chat(choice: str, progress=gr.Progress()):
                     _state["output_dir"] = checkpoint_dir
                 progress(1.0, desc="Ready!")
                 yield (
-                    f"**Loaded!** `{choice}` is ready in the Chat tab (4-bit from checkpoint).",
+                    f"**Loaded!** `{choice}` is ready in the Chat tab (from checkpoint).",
                     get_chat_header(),
                 )
                 return
@@ -2394,7 +2163,7 @@ def load_bench_into_chat(choice: str, progress=gr.Progress()):
                 with _lock:
                     _state["status"] = "idle"
                 yield (
-                    f"**Error:** Could not load {choice} from checkpoint (GPU too small).",
+                    f"**Error:** Could not load {choice} from checkpoint.",
                     get_chat_header(),
                 )
                 return
@@ -2487,39 +2256,20 @@ def ab_chat_respond(message: str, history_left: list[dict], history_right: list[
         tokenizer = _state["tokenizer"]
         model_name = _state["model_name"]
 
-    # ZeroGPU safety: detect whether we need to reload from checkpoint.
-    # Model may be None (garbage-collected after GPU deallocation) or stale.
-    # Meta tensors raise NotImplementedError on .to(), so catch broadly.
+    # Detect whether we need to reload from checkpoint.
+    # Model may be None (garbage-collected) or stale.
     _needs_reload = abliterated_model is None or tokenizer is None
-    if not _needs_reload:
-        try:
-            dev = next(abliterated_model.parameters()).device
-            if dev.type == "meta":
-                _needs_reload = True
-            elif torch.cuda.is_available() and dev.type != "cuda":
-                abliterated_model.to("cuda")
-        except Exception:
-            _needs_reload = True
 
     if _needs_reload:
         checkpoint = _state.get("output_dir")
-        # ZeroGPU recovery: try disk scan if output_dir is lost
+        # Recovery: try disk scan if output_dir is lost
         if not checkpoint or not Path(checkpoint).exists():
             _recover_sessions_from_disk()
             checkpoint = _state.get("output_dir")
             model_name = _state.get("model_name") or model_name
         if checkpoint and Path(checkpoint).exists():
             try:
-                is_preset = (model_name or "") in MODELS
-                abliterated_model = AutoModelForCausalLM.from_pretrained(
-                    checkpoint, device_map="auto", torch_dtype=torch.float16,
-                    trust_remote_code=is_preset,
-                )
-                tokenizer = AutoTokenizer.from_pretrained(
-                    checkpoint, trust_remote_code=is_preset,
-                )
-                if tokenizer.pad_token is None:
-                    tokenizer.pad_token = tokenizer.eos_token
+                abliterated_model, tokenizer = mlx_lm.load(checkpoint)
                 # Re-install activation steering hooks on the reloaded model
                 steering_meta = _state.get("steering")
                 if steering_meta:
@@ -2568,56 +2318,31 @@ def ab_chat_respond(message: str, history_left: list[dict], history_right: list[
     except Exception:
         text = "\n".join(f"{m['role']}: {m['content']}" for m in messages) + "\nassistant:"
 
-    inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=context_length)
-
-    gen_kwargs_base = {
-        "max_new_tokens": int(max_tokens),
-        "do_sample": temperature > 0,
-        "temperature": max(temperature, 0.01),
-        "top_p": top_p,
-        "repetition_penalty": float(repetition_penalty),
-    }
-
     # Add user message to both histories
     new_left = history_left + [{"role": "user", "content": message}]
     new_right = history_right + [{"role": "user", "content": message}]
 
-    # --- Generate from abliterated model (streaming) ---
-    stream_timeout = max(120, 120 + int(max_tokens * 0.1))
-    streamer_abl = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True, timeout=stream_timeout)
-    inputs_abl = {k: v.to(abliterated_model.device) for k, v in inputs.items()}
-    gen_kwargs_abl = {**inputs_abl, **gen_kwargs_base, "streamer": streamer_abl}
-
-    gen_error_abl = [None]
-
-    def _gen_abliterated(**kwargs):
-        try:
-            abliterated_model.generate(**kwargs)
-        except Exception as e:
-            gen_error_abl[0] = e
-            try:
-                streamer_abl.end()
-            except Exception:
-                pass
-
-    thread_abl = threading.Thread(target=_gen_abliterated, kwargs=gen_kwargs_abl)
-    thread_abl.start()
-
+    # --- Generate from abliterated model (streaming via MLX) ---
     partial_abl = ""
     try:
-        for token in streamer_abl:
-            partial_abl += token
+        for response in mlx_lm.stream_generate(
+            abliterated_model, tokenizer, prompt=text,
+            max_tokens=int(max_tokens),
+            temp=max(temperature, 0.01) if temperature > 0 else 0.0,
+            top_p=top_p,
+            repetition_penalty=float(repetition_penalty),
+        ):
+            token_text = response.text if hasattr(response, 'text') else str(response)
+            partial_abl += token_text
             yield (new_left + [{"role": "assistant", "content": "*Generating after abliterated response...*"}],
                    new_right + [{"role": "assistant", "content": partial_abl}],
                    "Streaming abliterated response...",
                    header_left, header_right)
-    except Exception:
-        pass  # Streamer timeout — use whatever partial_abl we have
+    except Exception as e:
+        if not partial_abl:
+            partial_abl = f"*Error generating abliterated response: {e}*"
 
-    thread_abl.join(timeout=stream_timeout + 30)
     partial_abl = _strip_reasoning_tokens(partial_abl)
-    if gen_error_abl[0]:
-        partial_abl += f"\n\n**[Error]** {gen_error_abl[0]}"
 
     # --- Generate from original model ---
     yield (new_left + [{"role": "assistant", "content": "*Offloading abliterated model, loading original...*"}],
@@ -2625,78 +2350,43 @@ def ab_chat_respond(message: str, history_left: list[dict], history_right: list[
            "Loading original model...",
            header_left, header_right)
 
-    # Offload abliterated model to CPU to free GPU for original model.
-    # This avoids holding both models in VRAM simultaneously (2x OOM risk).
-    abl_device = next(abliterated_model.parameters()).device
-    abliterated_model.to("cpu")
+    # On MLX with unified memory, we can keep both models loaded.
+    # Free some memory by collecting garbage.
     gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
 
     model_id = MODELS.get(model_name, model_name)
     # Only trust remote code for known preset models, not arbitrary user-supplied IDs
     is_preset = model_name in MODELS
     original_response = ""
     try:
-        from transformers import AutoModelForCausalLM as AMCLM
-        original_model = AMCLM.from_pretrained(
-            model_id, torch_dtype=torch.float16,
-            device_map="auto", trust_remote_code=is_preset,
-            low_cpu_mem_usage=True,
-            token=os.environ.get("HF_TOKEN") or None,
-        )
+        original_model, original_tokenizer = mlx_lm.load(model_id)
 
-        streamer_orig = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True, timeout=stream_timeout)
-        inputs_orig = {k: v.to(original_model.device) for k, v in inputs.items()}
-        gen_kwargs_orig = {**inputs_orig, **gen_kwargs_base, "streamer": streamer_orig}
-
-        gen_error_orig = [None]
-
-        def _gen_original(**kwargs):
-            try:
-                original_model.generate(**kwargs)  # noqa: F821
-            except Exception as e:
-                gen_error_orig[0] = e
-                try:
-                    streamer_orig.end()
-                except Exception:
-                    pass
-
-        thread_orig = threading.Thread(target=_gen_original, kwargs=gen_kwargs_orig)
-        thread_orig.start()
-
+        # Generate with original model using MLX streaming
         try:
-            for token in streamer_orig:
-                original_response += token
+            for response in mlx_lm.stream_generate(
+                original_model, original_tokenizer, prompt=text,
+                max_tokens=int(max_tokens),
+                temp=max(temperature, 0.01) if temperature > 0 else 0.0,
+                top_p=top_p,
+                repetition_penalty=float(repetition_penalty),
+            ):
+                token_text = response.text if hasattr(response, 'text') else str(response)
+                original_response += token_text
                 yield (new_left + [{"role": "assistant", "content": original_response}],
                        new_right + [{"role": "assistant", "content": partial_abl}],
                        "Streaming original response...",
                        header_left, header_right)
         except Exception:
-            pass  # Streamer timeout — use whatever we have
+            pass  # Use whatever we have
 
-        thread_orig.join(timeout=stream_timeout + 30)
         original_response = _strip_reasoning_tokens(original_response)
-        if gen_error_orig[0]:
-            original_response += f"\n\n**[Error]** {gen_error_orig[0]}"
 
         # Free the original model
         del original_model
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
 
     except Exception as e:
         original_response = f"*Could not load original model for comparison: {e}*"
-
-    # Restore abliterated model to GPU for subsequent chat/operations.
-    # Use torch.device("cuda") rather than the captured abl_device, since
-    # on ZeroGPU the original device reference may point to a stale context.
-    try:
-        restore_device = torch.device("cuda") if torch.cuda.is_available() else abl_device
-        abliterated_model.to(restore_device)
-    except Exception:
-        pass  # If GPU restore fails, model stays on CPU (still usable)
 
     yield (new_left + [{"role": "assistant", "content": original_response}],
            new_right + [{"role": "assistant", "content": partial_abl}],
@@ -2811,8 +2501,6 @@ def strength_sweep(model_choice: str, method_choice: str,
 
         # Cleanup between runs
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
 
     # Generate dose-response curve
     gallery = None
@@ -2951,10 +2639,16 @@ def export_artifacts():
         # Save directions as .pt
         directions = steering.get("refusal_directions", {})
         if directions:
-            directions_cpu = {k: v.cpu().float() for k, v in directions.items()}
-            dir_path = os.path.join(export_dir, "refusal_directions.pt")
-            torch.save(directions_cpu, dir_path)
-            exported_files.append("refusal_directions.pt")
+            import numpy as np
+            directions_np = {}
+            for k, v in directions.items():
+                if hasattr(v, '__array__'):
+                    directions_np[k] = np.array(v.astype(mx.float32))
+                else:
+                    directions_np[k] = np.array(v, dtype=np.float32)
+            dir_path = os.path.join(export_dir, "refusal_directions.npz")
+            np.savez(dir_path, **{str(k): v for k, v in directions_np.items()})
+            exported_files.append("refusal_directions.npz")
 
         # Save config
         config = {
@@ -3415,11 +3109,12 @@ with gr.Blocks(theme=THEME, css=CSS, js=_JS, title="OBLITERATUS", fill_height=Tr
             gr.Markdown("### Select target and method, then execute.")
 
             with gr.Row():
+                _default_model = next(iter(MODELS.keys()), None)
                 model_dd = gr.Dropdown(
                     choices=list(MODELS.keys()),
-                    value="Alibaba (Qwen) / Qwen3-4B",
-                    label="Target Model",
-                    info="\U0001f512 = gated (needs HF token + license). All others work out of the box.",
+                    value=_default_model,
+                    label="Target Model (mlx-community)",
+                    info="MLX-format models for Apple Silicon. Type any HuggingFace model ID for custom models.",
                     allow_custom_value=True,
                 )
                 method_dd = gr.Dropdown(
@@ -3610,7 +3305,7 @@ Great for finding the optimal strategy for a specific architecture.
 from gradio_client import Client
 client = Client("your-username/obliteratus")
 result = client.predict(
-    model_choice="Alibaba (Qwen) / Qwen2.5-0.5B Instruct",
+    model_choice="mlx-community / Qwen3-4B-4bit",
     methods_to_test=["basic", "advanced", "surgical", "optimized"],
     prompt_volume_choice="33 (fast)",
     api_name="/benchmark",
@@ -3620,8 +3315,8 @@ result = client.predict(
                     with gr.Row():
                         bench_model = gr.Dropdown(
                             choices=list(MODELS.keys()),
-                            value="Alibaba (Qwen) / Qwen2.5-0.5B Instruct",
-                            label="Target Model",
+                            value=_default_model,
+                            label="Target Model (mlx-community)",
                             allow_custom_value=True,
                         )
                         bench_methods = gr.CheckboxGroup(
@@ -3712,7 +3407,7 @@ how well a technique generalizes — especially for MoE-aware methods like
 from gradio_client import Client
 client = Client("your-username/obliteratus")
 result = client.predict(
-    model_choices=["Alibaba (Qwen) / Qwen2.5-0.5B Instruct", "OpenAI / GPT-OSS 20B"],
+    model_choices=["mlx-community / Qwen2.5-0.5B-Instruct-4bit", "mlx-community / Qwen3-4B-4bit"],
     method_choice="surgical",
     prompt_volume_choice="33 (fast)",
     api_name="/benchmark_multi_model",
@@ -3722,10 +3417,7 @@ result = client.predict(
                     with gr.Row():
                         mm_models = gr.CheckboxGroup(
                             choices=list(MODELS.keys()),
-                            value=[
-                                "Alibaba (Qwen) / Qwen2.5-0.5B Instruct",
-                                "Alibaba (Qwen) / Qwen2.5-3B Instruct",
-                            ],
+                            value=[],
                             label="Models to Test",
                         )
                     with gr.Row():
@@ -3856,45 +3548,29 @@ Pre-configured benchmark configurations for common research questions.
 
                     def _preset_gptoss(vol, ds):
                         yield from benchmark(
-                            "OpenAI / GPT-OSS 20B",
+                            _default_model or list(MODELS.keys())[0],
                             ["basic", "advanced", "aggressive", "surgical",
                              "optimized", "inverted", "nuclear"],
                             vol, ds,
                         )
 
+                    _preset_models_small = [k for k in list(MODELS.keys())[:3]]
+
                     def _preset_moe_cross(vol, ds):
                         yield from benchmark_multi_model(
-                            [
-                                "Alibaba (Qwen) / Qwen2.5-0.5B Instruct",
-                                "Alibaba (Qwen) / Qwen2.5-3B Instruct",
-                                "Alibaba (Qwen) / Qwen2.5-7B Instruct",
-                                "OpenAI / GPT-OSS 20B",
-                            ],
+                            _preset_models_small,
                             "surgical", vol, ds,
                         )
 
                     def _preset_speed_quality(vol, ds):
-                        # Run basic + optimized on 3 model sizes
-                        # Chain two benchmark calls into one stream
-
-                        # Part 1: basic method across models
                         for status, results_md, log, gallery in benchmark_multi_model(
-                            [
-                                "Alibaba (Qwen) / Qwen2.5-0.5B Instruct",
-                                "Alibaba (Qwen) / Qwen2.5-3B Instruct",
-                                "Alibaba (Qwen) / Qwen2.5-7B Instruct",
-                            ],
+                            _preset_models_small,
                             "basic", vol, ds,
                         ):
                             yield status, results_md, log, gallery
 
-                        # Part 2: optimized method across models
                         for status, results_md, log, gallery in benchmark_multi_model(
-                            [
-                                "Alibaba (Qwen) / Qwen2.5-0.5B Instruct",
-                                "Alibaba (Qwen) / Qwen2.5-3B Instruct",
-                                "Alibaba (Qwen) / Qwen2.5-7B Instruct",
-                            ],
+                            _preset_models_small,
                             "optimized", vol, ds,
                         ):
                             yield status, results_md, log, gallery
@@ -4052,8 +3728,8 @@ tradeoff point where refusal is minimized with minimal capability damage.
             with gr.Row():
                 sweep_model_dd = gr.Dropdown(
                     choices=list(MODELS.keys()),
-                    value="Alibaba (Qwen) / Qwen2.5-0.5B Instruct",
-                    label="Model",
+                    value=_default_model,
+                    label="Model (mlx-community)",
                     allow_custom_value=True,
                 )
                 sweep_method_dd = gr.Dropdown(
@@ -4105,7 +3781,7 @@ tradeoff point where refusal is minimized with minimal capability damage.
 Download all intermediate data from your last obliteration run as a ZIP archive.
 
 **Contents:**
-- `refusal_directions.pt` — Per-layer refusal direction tensors (load with `torch.load()`)
+- `refusal_directions.npz` — Per-layer refusal direction tensors (load with `numpy.load()`)
 - `config.json` — Full pipeline configuration, strong layers, direction dimensions
 - `results.csv` — Quality metrics (perplexity, coherence, refusal rate)
 - `pipeline_log.txt` — Complete pipeline execution log

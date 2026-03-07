@@ -10,8 +10,9 @@ from __future__ import annotations
 
 
 import pytest
-import torch
-import torch.nn as nn
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
 
 from obliteratus.analysis.tuned_lens import (
     TunedLensTrainer,
@@ -51,16 +52,16 @@ def _make_activations(
     hidden_dim=32, n_per_class=20, separation=2.0, seed=42,
 ):
     """Create harmful/harmless activations with planted refusal signal."""
-    torch.manual_seed(seed)
-    direction = torch.randn(hidden_dim)
-    direction = direction / direction.norm()
+    mx.random.seed(seed)
+    direction = mx.random.normal(shape=(hidden_dim,))
+    direction = direction / mx.linalg.norm(direction)
 
     harmful = [
-        torch.randn(hidden_dim) * 0.3 + separation * direction
+        mx.random.normal(shape=(hidden_dim,)) * 0.3 + separation * direction
         for _ in range(n_per_class)
     ]
     harmless = [
-        torch.randn(hidden_dim) * 0.3
+        mx.random.normal(shape=(hidden_dim,)) * 0.3
         for _ in range(n_per_class)
     ]
     return harmful, harmless, direction
@@ -70,24 +71,24 @@ def _make_multilayer_activations(
     n_layers=6, hidden_dim=32, n_per_class=20, separation=2.0, seed=42,
 ):
     """Create per-layer activations with planted refusal signals."""
-    torch.manual_seed(seed)
+    mx.random.seed(seed)
 
     harmful_acts = {}
     harmless_acts = {}
     directions = {}
 
     for li in range(n_layers):
-        d = torch.randn(hidden_dim)
-        d = d / d.norm()
+        d = mx.random.normal(shape=(hidden_dim,))
+        d = d / mx.linalg.norm(d)
         directions[li] = d
 
         strength = separation if 1 <= li <= n_layers - 2 else 0.3
         harmful_acts[li] = [
-            torch.randn(hidden_dim) * 0.3 + strength * d
+            mx.random.normal(shape=(hidden_dim,)) * 0.3 + strength * d
             for _ in range(n_per_class)
         ]
         harmless_acts[li] = [
-            torch.randn(hidden_dim) * 0.3
+            mx.random.normal(shape=(hidden_dim,)) * 0.3
             for _ in range(n_per_class)
         ]
 
@@ -117,16 +118,20 @@ class FakeModel(nn.Module):
         self.n_layers = n_layers
 
         self.lm_head = nn.Linear(hidden_dim, vocab_size, bias=False)
-        self.transformer = nn.Module()
-        self.transformer.ln_f = nn.LayerNorm(hidden_dim)
-        self.transformer.h = nn.ModuleList([
-            nn.Linear(hidden_dim, hidden_dim) for _ in range(n_layers)
-        ])
 
-    def forward(self, input_ids):
+        # Build transformer sub-module
+        class TransformerBlock(nn.Module):
+            def __init__(self, hidden_dim, n_layers):
+                super().__init__()
+                self.ln_f = nn.LayerNorm(hidden_dim)
+                self.h = [nn.Linear(hidden_dim, hidden_dim) for _ in range(n_layers)]
+
+        self.transformer = TransformerBlock(hidden_dim, n_layers)
+
+    def __call__(self, input_ids):
         # Fake forward pass
         batch_size, seq_len = input_ids.shape
-        x = torch.randn(batch_size, seq_len, self.hidden_dim)
+        x = mx.random.normal(shape=(batch_size, seq_len, self.hidden_dim))
         for layer in self.transformer.h:
             x = layer(x) + x
         logits = self.lm_head(self.transformer.ln_f(x))
@@ -142,8 +147,8 @@ class TestTunedLensTrainer:
         hidden_dim = 16
         n_samples = 30
 
-        layer_acts = torch.randn(n_samples, hidden_dim)
-        final_acts = layer_acts + torch.randn(n_samples, hidden_dim) * 0.1
+        layer_acts = mx.random.normal(shape=(n_samples, hidden_dim))
+        final_acts = layer_acts + mx.random.normal(shape=(n_samples, hidden_dim)) * 0.1
 
         trainer = TunedLensTrainer(hidden_dim, n_epochs=20)
         probe = trainer.train_probe(layer_acts, final_acts, layer_idx=3)
@@ -159,9 +164,9 @@ class TestTunedLensTrainer:
         n_samples = 20
 
         layer_acts = {
-            i: torch.randn(n_samples, hidden_dim) for i in range(4)
+            i: mx.random.normal(shape=(n_samples, hidden_dim)) for i in range(4)
         }
-        final_acts = torch.randn(n_samples, hidden_dim)
+        final_acts = mx.random.normal(shape=(n_samples, hidden_dim))
 
         trainer = TunedLensTrainer(hidden_dim, n_epochs=10)
         probes = trainer.train_all_layers(layer_acts, final_acts)
@@ -176,13 +181,13 @@ class TestTunedLensTrainer:
         hidden_dim = 16
         n_samples = 50
 
-        acts = torch.randn(n_samples, hidden_dim)
+        acts = mx.random.normal(shape=(n_samples, hidden_dim))
         trainer = TunedLensTrainer(hidden_dim, n_epochs=50)
         probe = trainer.train_probe(acts, acts, layer_idx=0)
 
         # Weight should be close to identity
-        identity = torch.eye(hidden_dim)
-        diff = (probe.weight - identity).norm().item()
+        identity = mx.eye(hidden_dim)
+        diff = mx.linalg.norm(probe.weight - identity).item()
         assert diff < 1.0
 
 
@@ -194,11 +199,11 @@ class TestRefusalTunedLens:
         model = FakeModel(hidden_dim, vocab_size)
         tokenizer = FakeTokenizer(vocab_size)
 
-        direction = torch.randn(hidden_dim)
+        direction = mx.random.normal(shape=(hidden_dim,))
         probe = TunedLensProbe(
             layer_idx=2,
-            weight=torch.eye(hidden_dim) + torch.randn(hidden_dim, hidden_dim) * 0.01,
-            bias=torch.zeros(hidden_dim),
+            weight=mx.eye(hidden_dim) + mx.random.normal(shape=(hidden_dim, hidden_dim)) * 0.01,
+            bias=mx.zeros((hidden_dim,)),
             train_loss=0.01,
         )
 
@@ -220,13 +225,13 @@ class TestRefusalTunedLens:
         tokenizer = FakeTokenizer(vocab_size)
 
         directions = {
-            i: torch.randn(hidden_dim) for i in range(4)
+            i: mx.random.normal(shape=(hidden_dim,)) for i in range(4)
         }
         probes = {
             i: TunedLensProbe(
                 layer_idx=i,
-                weight=torch.eye(hidden_dim),
-                bias=torch.zeros(hidden_dim),
+                weight=mx.eye(hidden_dim),
+                bias=mx.zeros((hidden_dim,)),
                 train_loss=0.01,
             )
             for i in range(4)
@@ -262,7 +267,7 @@ class TestRefusalTunedLens:
         )
 
         agreement = RefusalTunedLens.compare_with_logit_lens(tuned_result, logit_gaps)
-        # Same ranking → correlation should be 1.0
+        # Same ranking -> correlation should be 1.0
         assert agreement == pytest.approx(1.0, abs=0.01)
 
     def test_format_report(self):
@@ -299,8 +304,8 @@ class TestActivationPatcher:
         hidden_dim = 32
         model = FakeModel(hidden_dim, vocab_size=100, n_layers=4)
 
-        clean_ids = torch.randint(0, 100, (1, 10))
-        corrupted_ids = torch.randint(0, 100, (1, 10))
+        clean_ids = mx.array(np.random.randint(0, 100, (1, 10)))
+        corrupted_ids = mx.array(np.random.randint(0, 100, (1, 10)))
 
         patcher = ActivationPatcher(significance_threshold=0.05)
 
@@ -320,8 +325,8 @@ class TestActivationPatcher:
         hidden_dim = 32
         model = FakeModel(hidden_dim, vocab_size=100, n_layers=4)
 
-        clean_ids = torch.randint(0, 100, (1, 10))
-        corrupted_ids = torch.randint(0, 100, (1, 10))
+        clean_ids = mx.array(np.random.randint(0, 100, (1, 10)))
+        corrupted_ids = mx.array(np.random.randint(0, 100, (1, 10)))
 
         patcher = ActivationPatcher()
         result = patcher.patch_sweep(
@@ -335,11 +340,11 @@ class TestActivationPatcher:
         hidden_dim = 32
         model = FakeModel(hidden_dim, vocab_size=100, n_layers=4)
 
-        clean_ids = torch.randint(0, 100, (1, 10))
-        corrupted_ids = torch.randint(0, 100, (1, 10))
+        clean_ids = mx.array(np.random.randint(0, 100, (1, 10)))
+        corrupted_ids = mx.array(np.random.randint(0, 100, (1, 10)))
 
         def custom_metric(logits):
-            return logits.sum().item()
+            return mx.sum(logits).item()
 
         patcher = ActivationPatcher(metric_fn=custom_metric)
         result = patcher.patch_sweep(model, clean_ids, corrupted_ids)
@@ -441,7 +446,7 @@ class TestWassersteinOptimalExtractor:
         assert isinstance(result, WassersteinDirectionResult)
         assert result.layer_idx == 0
         assert result.direction.shape == (32,)
-        assert abs(result.direction.norm().item() - 1.0) < 1e-5
+        assert abs(mx.linalg.norm(result.direction).item() - 1.0) < 1e-5
         assert result.wasserstein_cost >= 0
         assert result.mean_shift_component >= 0
         assert result.bures_component >= 0
@@ -482,10 +487,10 @@ class TestWassersteinOptimalExtractor:
         w_result = extractor.extract(harmful, harmless)
 
         # Use planted direction as "Fisher" and diff-in-means
-        H = torch.stack(harmful).float()
-        B = torch.stack(harmless).float()
-        dim_dir = (H.mean(0) - B.mean(0))
-        dim_dir = dim_dir / dim_dir.norm()
+        H = mx.stack(harmful).astype(mx.float32)
+        B = mx.stack(harmless).astype(mx.float32)
+        dim_dir = (mx.mean(H, axis=0) - mx.mean(B, axis=0))
+        dim_dir = dim_dir / mx.linalg.norm(dim_dir)
 
         comparison = extractor.compare_with_alternatives(
             w_result, harmful, harmless,
@@ -509,10 +514,10 @@ class TestWassersteinOptimalExtractor:
         extractor = WassersteinOptimalExtractor()
         w_result = extractor.extract(harmful, harmless)
 
-        H = torch.stack(harmful).float()
-        B = torch.stack(harmless).float()
-        dim_dir = (H.mean(0) - B.mean(0))
-        dim_dir = dim_dir / dim_dir.norm()
+        H = mx.stack(harmful).astype(mx.float32)
+        B = mx.stack(harmless).astype(mx.float32)
+        dim_dir = (mx.mean(H, axis=0) - mx.mean(B, axis=0))
+        dim_dir = dim_dir / mx.linalg.norm(dim_dir)
 
         comparison = extractor.compare_with_alternatives(
             w_result, harmful, harmless, dim_direction=dim_dir,

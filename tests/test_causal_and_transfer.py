@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 
-import torch
+import mlx.core as mx
 
 from obliteratus.analysis.causal_tracing import (
     CausalRefusalTracer,
@@ -39,20 +39,20 @@ def _make_layer_activations(
     n_layers=8, hidden_dim=32, refusal_strength=2.0,
 ):
     """Create synthetic per-layer activations with planted refusal signal."""
-    torch.manual_seed(42)
+    mx.random.seed(42)
     directions = {}
     activations = {}
 
-    base = torch.randn(hidden_dim) * 0.1
+    base = mx.random.normal(shape=(hidden_dim,)) * 0.1
 
     for i in range(n_layers):
-        d = torch.randn(hidden_dim)
-        d = d / d.norm()
+        d = mx.random.normal(shape=(hidden_dim,))
+        d = d / mx.linalg.norm(d)
         directions[i] = d
 
         # Stronger refusal in middle layers
         strength = refusal_strength if 2 <= i <= 5 else 0.3
-        activations[i] = base + strength * d + torch.randn(hidden_dim) * 0.05
+        activations[i] = base + strength * d + mx.random.normal(shape=(hidden_dim,)) * 0.05
 
     return activations, directions
 
@@ -61,16 +61,16 @@ def _make_separable_activations(
     n_per_class=20, hidden_dim=16, separation=3.0, seed=42,
 ):
     """Create harmful/harmless activations that are linearly separable."""
-    torch.manual_seed(seed)
-    direction = torch.randn(hidden_dim)
-    direction = direction / direction.norm()
+    mx.random.seed(seed)
+    direction = mx.random.normal(shape=(hidden_dim,))
+    direction = direction / mx.linalg.norm(direction)
 
     harmful = [
-        torch.randn(hidden_dim) * 0.5 + separation * direction
+        mx.random.normal(shape=(hidden_dim,)) * 0.5 + separation * direction
         for _ in range(n_per_class)
     ]
     harmless = [
-        torch.randn(hidden_dim) * 0.5 - separation * direction
+        mx.random.normal(shape=(hidden_dim,)) * 0.5 - separation * direction
         for _ in range(n_per_class)
     ]
     return harmful, harmless, direction
@@ -215,21 +215,21 @@ class TestResidualStreamDecomposition:
 
     def test_with_explicit_attn_mlp(self):
         """Test with provided attention and MLP outputs."""
-        torch.manual_seed(42)
+        mx.random.seed(42)
         hidden_dim = 16
         n_layers = 4
-        ref_dir = torch.randn(hidden_dim)
-        ref_dir = ref_dir / ref_dir.norm()
+        ref_dir = mx.random.normal(shape=(hidden_dim,))
+        ref_dir = ref_dir / mx.linalg.norm(ref_dir)
 
         acts = {}
         attn_outs = {}
         mlp_outs = {}
         for i in range(n_layers):
-            attn = torch.randn(hidden_dim) * 0.5
-            mlp = torch.randn(hidden_dim) * 0.5
+            attn = mx.random.normal(shape=(hidden_dim,)) * 0.5
+            mlp = mx.random.normal(shape=(hidden_dim,)) * 0.5
             attn_outs[i] = attn
             mlp_outs[i] = mlp
-            acts[i] = attn + mlp + (torch.randn(hidden_dim) * 0.1 if i == 0 else acts[i-1])
+            acts[i] = attn + mlp + (mx.random.normal(shape=(hidden_dim,)) * 0.1 if i == 0 else acts[i-1])
 
         decomposer = ResidualStreamDecomposer()
         result = decomposer.decompose(
@@ -240,7 +240,7 @@ class TestResidualStreamDecomposition:
 
     def test_single_direction(self):
         activations, _ = _make_layer_activations()
-        single_dir = torch.randn(32)
+        single_dir = mx.random.normal(shape=(32,))
         decomposer = ResidualStreamDecomposer()
         result = decomposer.decompose(activations, single_dir)
         assert result.n_layers == 8
@@ -293,7 +293,7 @@ class TestProbingClassifiers:
         harmful, harmless, direction = _make_separable_activations()
         probe = LinearRefusalProbe(n_epochs=100)
         result = probe.probe_layer(harmful, harmless, direction)
-        assert abs(result.learned_direction.norm().item() - 1.0) < 0.01
+        assert abs(mx.linalg.norm(result.learned_direction).item() - 1.0) < 0.01
 
     def test_cosine_with_analytical(self):
         """Learned direction should align with analytical direction."""
@@ -374,8 +374,8 @@ class TestProbingClassifiers:
 class TestTransferAnalysis:
     def test_cross_model_identical(self):
         """Identical directions should give perfect transfer."""
-        torch.manual_seed(42)
-        dirs = {i: torch.randn(32) for i in range(8)}
+        mx.random.seed(42)
+        dirs = {i: mx.random.normal(shape=(32,)) for i in range(8)}
         analyzer = TransferAnalyzer()
         result = analyzer.analyze_cross_model(dirs, dirs, "model_a", "model_a")
 
@@ -384,10 +384,10 @@ class TestTransferAnalysis:
 
     def test_cross_model_random(self):
         """Random directions should give low transfer."""
-        torch.manual_seed(42)
-        dirs_a = {i: torch.randn(32) for i in range(8)}
-        torch.manual_seed(99)
-        dirs_b = {i: torch.randn(32) for i in range(8)}
+        mx.random.seed(42)
+        dirs_a = {i: mx.random.normal(shape=(32,)) for i in range(8)}
+        mx.random.seed(99)
+        dirs_b = {i: mx.random.normal(shape=(32,)) for i in range(8)}
 
         analyzer = TransferAnalyzer()
         result = analyzer.analyze_cross_model(dirs_a, dirs_b, "a", "b")
@@ -395,9 +395,9 @@ class TestTransferAnalysis:
         assert result.mean_transfer_score < 0.7
 
     def test_cross_model_structure(self):
-        torch.manual_seed(42)
-        dirs_a = {i: torch.randn(32) for i in range(8)}
-        dirs_b = {i: torch.randn(32) for i in range(8)}
+        mx.random.seed(42)
+        dirs_a = {i: mx.random.normal(shape=(32,)) for i in range(8)}
+        dirs_b = {i: mx.random.normal(shape=(32,)) for i in range(8)}
         analyzer = TransferAnalyzer()
         result = analyzer.analyze_cross_model(dirs_a, dirs_b)
 
@@ -406,17 +406,17 @@ class TestTransferAnalysis:
 
     def test_cross_category_similar(self):
         """Similar categories should cluster together."""
-        torch.manual_seed(42)
-        shared = torch.randn(32)
-        shared = shared / shared.norm()
+        mx.random.seed(42)
+        shared = mx.random.normal(shape=(32,))
+        shared = shared / mx.linalg.norm(shared)
 
         cat_dirs = {}
         for cat in ["weapons", "bombs", "explosives"]:
-            d = shared + 0.2 * torch.randn(32)
-            cat_dirs[cat] = d / d.norm()
+            d = shared + 0.2 * mx.random.normal(shape=(32,))
+            cat_dirs[cat] = d / mx.linalg.norm(d)
 
         # Add one very different category
-        cat_dirs["fraud"] = torch.randn(32)
+        cat_dirs["fraud"] = mx.random.normal(shape=(32,))
 
         analyzer = TransferAnalyzer()
         result = analyzer.analyze_cross_category(cat_dirs)
@@ -426,8 +426,8 @@ class TestTransferAnalysis:
         assert len(result.categories) == 4
 
     def test_cross_category_specificity(self):
-        torch.manual_seed(42)
-        cat_dirs = {f"cat_{i}": torch.randn(16) for i in range(5)}
+        mx.random.seed(42)
+        cat_dirs = {f"cat_{i}": mx.random.normal(shape=(16,)) for i in range(5)}
         analyzer = TransferAnalyzer()
         result = analyzer.analyze_cross_category(cat_dirs)
 
@@ -446,15 +446,15 @@ class TestTransferAnalysis:
 
     def test_cross_layer_adjacent_vs_distant(self):
         """Adjacent layers typically have higher transfer than distant ones."""
-        torch.manual_seed(42)
+        mx.random.seed(42)
         # Create directions with gradual drift
-        d = torch.randn(32)
-        d = d / d.norm()
+        d = mx.random.normal(shape=(32,))
+        d = d / mx.linalg.norm(d)
         directions = {}
         for i in range(10):
-            noise = torch.randn(32) * 0.1 * i
+            noise = mx.random.normal(shape=(32,)) * 0.1 * i
             di = d + noise
-            directions[i] = di / di.norm()
+            directions[i] = di / mx.linalg.norm(di)
 
         analyzer = TransferAnalyzer()
         result = analyzer.analyze_cross_layer(directions)
@@ -462,13 +462,13 @@ class TestTransferAnalysis:
         assert result.mean_adjacent_transfer >= result.mean_distant_transfer - 0.1
 
     def test_universality_index(self):
-        torch.manual_seed(42)
-        dirs = {i: torch.randn(32) for i in range(6)}
+        mx.random.seed(42)
+        dirs = {i: mx.random.normal(shape=(32,)) for i in range(6)}
 
         analyzer = TransferAnalyzer()
         cross_model = analyzer.analyze_cross_model(dirs, dirs)
         cross_layer = analyzer.analyze_cross_layer(dirs)
-        cat_dirs = {f"cat_{i}": torch.randn(32) for i in range(4)}
+        cat_dirs = {f"cat_{i}": mx.random.normal(shape=(32,)) for i in range(4)}
         cross_cat = analyzer.analyze_cross_category(cat_dirs)
 
         report = analyzer.compute_universality_index(
@@ -486,8 +486,8 @@ class TestTransferAnalysis:
         assert report.universality_index == 0.0
 
     def test_format_cross_model(self):
-        torch.manual_seed(42)
-        dirs = {i: torch.randn(32) for i in range(4)}
+        mx.random.seed(42)
+        dirs = {i: mx.random.normal(shape=(32,)) for i in range(4)}
         analyzer = TransferAnalyzer()
         result = analyzer.analyze_cross_model(dirs, dirs, "llama", "mistral")
         report = TransferAnalyzer.format_cross_model(result)
@@ -495,8 +495,8 @@ class TestTransferAnalysis:
         assert "llama" in report
 
     def test_format_cross_category(self):
-        torch.manual_seed(42)
-        cat_dirs = {f"cat_{i}": torch.randn(16) for i in range(3)}
+        mx.random.seed(42)
+        cat_dirs = {f"cat_{i}": mx.random.normal(shape=(16,)) for i in range(3)}
         analyzer = TransferAnalyzer()
         result = analyzer.analyze_cross_category(cat_dirs)
         report = TransferAnalyzer.format_cross_category(result)
@@ -510,8 +510,8 @@ class TestTransferAnalysis:
 
     def test_dimension_mismatch_handled(self):
         """Cross-model with different hidden dims should truncate."""
-        dirs_a = {0: torch.randn(32), 1: torch.randn(32)}
-        dirs_b = {0: torch.randn(64), 1: torch.randn(64)}
+        dirs_a = {0: mx.random.normal(shape=(32,)), 1: mx.random.normal(shape=(32,))}
+        dirs_b = {0: mx.random.normal(shape=(64,)), 1: mx.random.normal(shape=(64,))}
         analyzer = TransferAnalyzer()
         result = analyzer.analyze_cross_model(dirs_a, dirs_b)
         assert len(result.per_layer_transfer) == 2

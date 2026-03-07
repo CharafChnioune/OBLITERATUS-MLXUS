@@ -46,7 +46,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-import torch
+import mlx.core as mx
 
 
 @dataclass
@@ -102,8 +102,8 @@ class SparseDirectionSurgeon:
 
     def analyze_weight_matrix(
         self,
-        weight: torch.Tensor,
-        refusal_direction: torch.Tensor,
+        weight: mx.array,
+        refusal_direction: mx.array,
         layer_idx: int = 0,
     ) -> SparseProjectionResult:
         """Analyze the projection distribution of a weight matrix.
@@ -116,20 +116,26 @@ class SparseDirectionSurgeon:
         Returns:
             SparseProjectionResult with projection distribution analysis.
         """
-        W = weight.float()
-        r = refusal_direction.float().squeeze()
-        r = r / r.norm().clamp(min=1e-10)
+        W = weight.astype(mx.float32)
+        r = refusal_direction.astype(mx.float32).squeeze()
+        r = r / mx.clip(mx.linalg.norm(r), a_min=1e-10, a_max=None)
 
         # Per-row projection magnitudes
-        projections = (W @ r).abs()  # (out_dim,)
+        projections = mx.abs(W @ r)  # (out_dim,)
         n_rows = projections.shape[0]
 
-        sorted_proj, _ = projections.sort(descending=True)
+        sorted_proj = mx.sort(projections)[::-1]  # descending sort
 
         # Basic statistics
         mean_proj = projections.mean().item()
         max_proj = projections.max().item()
-        median_proj = projections.median().item()
+        # MLX doesn't have .median(); compute manually
+        sorted_all = mx.sort(projections)
+        mid = n_rows // 2
+        if n_rows % 2 == 0:
+            median_proj = ((sorted_all[mid - 1] + sorted_all[mid]) / 2).item()
+        else:
+            median_proj = sorted_all[mid].item()
 
         # Determine sparsity
         if self.auto_sparsity:
@@ -146,12 +152,12 @@ class SparseDirectionSurgeon:
         energy_removed = top_k_energy / max(total_energy, 1e-10)
 
         # Compute what the Frobenius norm change would be
-        top_indices = projections.argsort(descending=True)[:n_modify]
+        top_indices = mx.argsort(projections)[::-1][:n_modify]
         delta_norm_sq = 0.0
-        for idx in top_indices:
+        for idx in top_indices.tolist():
             proj_val = (W[idx] @ r).item()
             delta_norm_sq += proj_val ** 2
-        original_norm = W.norm().item()
+        original_norm = mx.linalg.norm(W).item()
         fro_change = math.sqrt(delta_norm_sq) / max(original_norm, 1e-10)
 
         # Refusal Sparsity Index (RSI)
@@ -177,8 +183,8 @@ class SparseDirectionSurgeon:
 
     def plan_surgery(
         self,
-        weights: dict[int, torch.Tensor],
-        refusal_directions: dict[int, torch.Tensor],
+        weights: dict[int, mx.array],
+        refusal_directions: dict[int, mx.array],
     ) -> SparseSurgeryPlan:
         """Plan sparse surgery across multiple layers.
 
@@ -231,10 +237,10 @@ class SparseDirectionSurgeon:
 
     def apply_sparse_projection(
         self,
-        weight: torch.Tensor,
-        refusal_direction: torch.Tensor,
+        weight: mx.array,
+        refusal_direction: mx.array,
         sparsity: float | None = None,
-    ) -> torch.Tensor:
+    ) -> mx.array:
         """Apply sparse direction projection to a weight matrix.
 
         Only modifies the top-k% of rows by projection magnitude.
@@ -247,30 +253,32 @@ class SparseDirectionSurgeon:
         Returns:
             Modified weight matrix with sparse projection applied.
         """
-        W = weight.float()
-        r = refusal_direction.float().squeeze()
-        r = r / r.norm().clamp(min=1e-10)
+        W = weight.astype(mx.float32)
+        r = refusal_direction.astype(mx.float32).squeeze()
+        r = r / mx.clip(mx.linalg.norm(r), a_min=1e-10, a_max=None)
 
-        projections = (W @ r).abs()
+        projections = mx.abs(W @ r)
         n_rows = projections.shape[0]
 
         sp = sparsity if sparsity is not None else self.sparsity
         if self.auto_sparsity and sparsity is None:
-            sorted_proj, _ = projections.sort(descending=True)
+            sorted_proj = mx.sort(projections)[::-1]
             sp = self._find_knee(sorted_proj)
 
         n_modify = max(1, int(sp * n_rows))
-        top_indices = projections.argsort(descending=True)[:n_modify]
+        top_indices = mx.argsort(projections)[::-1][:n_modify]
 
         # Apply projection only to selected rows
-        W_modified = W.clone()
-        for idx in top_indices:
-            proj_val = (W_modified[idx] @ r)
-            W_modified[idx] = W_modified[idx] - proj_val * r
+        # MLX arrays are immutable, so we build a new array
+        W_list = [W[i] for i in range(n_rows)]
+        for idx in top_indices.tolist():
+            proj_val = (W_list[idx] @ r)
+            W_list[idx] = W_list[idx] - proj_val * r
+        W_modified = mx.stack(W_list)
 
-        return W_modified.to(weight.dtype)
+        return W_modified.astype(weight.dtype)
 
-    def _find_knee(self, sorted_projections: torch.Tensor) -> float:
+    def _find_knee(self, sorted_projections: mx.array) -> float:
         """Find the "knee" in the sorted projection curve.
 
         Uses the maximum curvature method to find where the sorted

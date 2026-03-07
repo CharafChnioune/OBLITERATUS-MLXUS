@@ -27,6 +27,7 @@ Architecture:
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import logging
@@ -578,12 +579,9 @@ if _ON_HF_SPACES and is_enabled() and _TELEMETRY_REPO:
 def _detect_gpu() -> tuple[str, float]:
     """Detect GPU name and VRAM. Returns ('', 0.0) if no GPU."""
     try:
-        import torch
-        if torch.cuda.is_available():
-            name = torch.cuda.get_device_name(0)
-            vram = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
-            return name, round(vram, 1)
-    except Exception:
+        import mlx.core as mx
+        return "Apple Silicon (MLX)", 0.0
+    except ImportError:
         pass
     return "", 0.0
 
@@ -861,28 +859,27 @@ def _get_environment_info() -> dict[str, str]:
         "python_version": platform.python_version(),
         "os": platform.system(),
         "arch": platform.machine(),
-        "torch_version": _get_torch_version(),
+        "mlx_version": _get_mlx_version(),
     }
 
 
-def _get_torch_version() -> str:
+def _get_mlx_version() -> str:
     try:
-        import torch
-        return torch.__version__
+        import mlx.core as mx
+        return mx.__version__
     except ImportError:
         return "not_installed"
 
 
-def _get_peak_vram() -> dict[str, float] | None:
+def _get_peak_memory() -> dict[str, float] | None:
     try:
-        import torch
-        if torch.cuda.is_available():
-            allocated = torch.cuda.max_memory_allocated() / (1024 ** 3)
-            reserved = torch.cuda.max_memory_reserved() / (1024 ** 3)
-            return {
-                "peak_allocated_gb": round(allocated, 2),
-                "peak_reserved_gb": round(reserved, 2),
-            }
+        import mlx.core as mx
+        active = mx.metal.get_active_memory() / (1024 ** 3)
+        peak = mx.metal.get_peak_memory() / (1024 ** 3)
+        return {
+            "peak_active_gb": round(active, 2),
+            "peak_memory_gb": round(peak, 2),
+        }
     except Exception:
         pass
     return None
@@ -894,36 +891,38 @@ def _direction_stats(pipeline) -> dict[str, Any]:
     subspaces = getattr(pipeline, "refusal_subspaces", {})
     if not directions:
         return {}
-    import torch
+    import mlx.core as mx
     stats: dict[str, Any] = {}
     norms = {}
     for idx, d in sorted(directions.items()):
-        if isinstance(d, torch.Tensor):
-            norms[str(idx)] = round(d.float().norm().item(), 4)
+        if isinstance(d, mx.array):
+            d_f = d.astype(mx.float32)
+            norms[str(idx)] = round(mx.sqrt(mx.sum(d_f * d_f)).item(), 4)
     if norms:
         stats["direction_norms"] = norms
     sorted_indices = sorted(directions.keys())
     if len(sorted_indices) >= 2:
         cosines = []
         for i in range(len(sorted_indices) - 1):
-            d1 = directions[sorted_indices[i]].float()
-            d2 = directions[sorted_indices[i + 1]].float()
-            cos = torch.nn.functional.cosine_similarity(
-                d1.unsqueeze(0), d2.unsqueeze(0)
-            ).item()
-            cosines.append(abs(cos))
+            d1 = directions[sorted_indices[i]].astype(mx.float32).reshape(-1)
+            d2 = directions[sorted_indices[i + 1]].astype(mx.float32).reshape(-1)
+            norm1 = mx.sqrt(mx.sum(d1 * d1))
+            norm2 = mx.sqrt(mx.sum(d2 * d2))
+            cos = mx.sum(d1 * d2) / (norm1 * norm2 + 1e-8)
+            cosines.append(abs(cos.item()))
         stats["mean_direction_persistence"] = round(sum(cosines) / len(cosines), 4)
     if subspaces:
         effective_ranks = {}
         for idx, sub in subspaces.items():
-            if isinstance(sub, torch.Tensor) and sub.dim() == 2 and sub.shape[0] > 1:
+            if isinstance(sub, mx.array) and sub.ndim == 2 and sub.shape[0] > 1:
                 try:
-                    s = torch.linalg.svdvals(sub.float())
+                    # MLX SVD
+                    U, s, Vt = mx.linalg.svd(sub.astype(mx.float32), stream=mx.cpu)
                     s = s[s > 1e-12]
-                    if len(s) > 0:
-                        p = s / s.sum()
-                        entropy = -(p * p.log()).sum()
-                        effective_ranks[str(idx)] = round(torch.exp(entropy).item(), 2)
+                    if s.size > 0:
+                        p = s / mx.sum(s)
+                        entropy = -mx.sum(p * mx.log(p))
+                        effective_ranks[str(idx)] = round(mx.exp(entropy).item(), 2)
                 except Exception:
                     pass
         if effective_ranks:
@@ -1129,7 +1128,7 @@ def maybe_send_pipeline_report(pipeline) -> None:
             direction_stats=_direction_stats(pipeline),
             excise_details=_extract_excise_details(pipeline),
             prompt_counts=_extract_prompt_counts(pipeline),
-            gpu_memory=_get_peak_vram(),
+            gpu_memory=_get_peak_memory(),
         )
         send_report(report)
     except Exception as e:
@@ -1168,7 +1167,7 @@ def maybe_send_informed_report(pipeline, informed_report) -> None:
             direction_stats=_direction_stats(pipeline),
             excise_details=_extract_excise_details(pipeline),
             prompt_counts=_extract_prompt_counts(pipeline),
-            gpu_memory=_get_peak_vram(),
+            gpu_memory=_get_peak_memory(),
             analysis_insights=analysis_insights,
             informed_extras=informed_extras,
         )

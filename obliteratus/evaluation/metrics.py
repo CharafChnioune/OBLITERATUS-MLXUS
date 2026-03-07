@@ -5,12 +5,11 @@ from __future__ import annotations
 import math
 from typing import Sequence
 
-import torch
-import torch.nn.functional as F
+import mlx.core as mx
 from sklearn.metrics import f1_score as sklearn_f1
 
 
-def perplexity(logits: torch.Tensor, labels: torch.Tensor) -> float:
+def perplexity(logits: mx.array, labels: mx.array) -> float:
     """Compute perplexity from causal-LM logits and label token IDs.
 
     Args:
@@ -21,15 +20,31 @@ def perplexity(logits: torch.Tensor, labels: torch.Tensor) -> float:
         Scalar perplexity (lower is better).
     """
     # Shift so that tokens < n predict n
-    shift_logits = logits[:, :-1, :].contiguous()
-    shift_labels = labels[:, 1:].contiguous()
+    shift_logits = logits[:, :-1, :]
+    shift_labels = labels[:, 1:]
 
-    loss = F.cross_entropy(
-        shift_logits.view(-1, shift_logits.size(-1)),
-        shift_labels.view(-1),
-        ignore_index=-100,
-        reduction="mean",
-    )
+    # Manual cross-entropy with ignore_index=-100
+    vocab_size = shift_logits.shape[-1]
+    flat_logits = shift_logits.reshape(-1, vocab_size)
+    flat_labels = shift_labels.reshape(-1)
+
+    # Create mask for valid (non-padding) positions
+    mask = flat_labels != -100
+    valid_labels = mx.where(mask, flat_labels, mx.zeros_like(flat_labels))
+
+    # Log-softmax
+    log_probs = flat_logits - mx.logsumexp(flat_logits, axis=-1, keepdims=True)
+
+    # Gather log probs at label positions
+    n = flat_logits.shape[0]
+    indices = mx.arange(n)
+    nll = -log_probs[indices, valid_labels]
+
+    # Apply mask and compute mean
+    masked_nll = nll * mask.astype(nll.dtype)
+    n_valid = mask.sum()
+    loss = masked_nll.sum() / mx.maximum(n_valid, mx.array(1, dtype=nll.dtype))
+
     return math.exp(loss.item())
 
 

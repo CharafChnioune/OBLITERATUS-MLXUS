@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import torch
+import mlx.core as mx
 
 from obliteratus.telemetry import (
     _ALLOWED_METHOD_CONFIG_KEYS,
@@ -212,8 +212,8 @@ class TestDirectionStats:
     def test_direction_norms(self):
         pipeline = MagicMock()
         pipeline.refusal_directions = {
-            0: torch.randn(128),
-            1: torch.randn(128),
+            0: mx.random.normal(shape=(128,)),
+            1: mx.random.normal(shape=(128,)),
         }
         pipeline.refusal_subspaces = {}
         stats = _direction_stats(pipeline)
@@ -223,10 +223,10 @@ class TestDirectionStats:
 
     def test_direction_persistence(self):
         """Adjacent layers with similar directions should have high persistence."""
-        d = torch.randn(128)
-        d = d / d.norm()
+        d = mx.random.normal(shape=(128,))
+        d = d / mx.linalg.norm(d)
         pipeline = MagicMock()
-        pipeline.refusal_directions = {0: d, 1: d + 0.01 * torch.randn(128)}
+        pipeline.refusal_directions = {0: d, 1: d + 0.01 * mx.random.normal(shape=(128,))}
         pipeline.refusal_subspaces = {}
         stats = _direction_stats(pipeline)
         assert "mean_direction_persistence" in stats
@@ -235,9 +235,9 @@ class TestDirectionStats:
     def test_effective_rank(self):
         """Multi-direction subspace should yield effective rank > 1."""
         pipeline = MagicMock()
-        pipeline.refusal_directions = {0: torch.randn(128)}
+        pipeline.refusal_directions = {0: mx.random.normal(shape=(128,))}
         # 4-direction subspace with distinct directions
-        sub = torch.randn(4, 128)
+        sub = mx.random.normal(shape=(4, 128))
         pipeline.refusal_subspaces = {0: sub}
         stats = _direction_stats(pipeline)
         assert "effective_ranks" in stats
@@ -393,10 +393,10 @@ def _make_mock_pipeline():
     p._excise_modified_count = 128
 
     # Direction data
-    d = torch.randn(4096)
-    d = d / d.norm()
-    p.refusal_directions = {10: d, 11: d + 0.01 * torch.randn(4096), 12: d, 13: d}
-    p.refusal_subspaces = {10: torch.randn(4, 4096)}
+    d = mx.random.normal(shape=(4096,))
+    d = d / mx.linalg.norm(d)
+    p.refusal_directions = {10: d, 11: d + 0.01 * mx.random.normal(shape=(4096,)), 12: d, 13: d}
+    p.refusal_subspaces = {10: mx.random.normal(shape=(4, 4096))}
 
     # Excise details
     p._refusal_heads = {10: [(0, 0.9), (3, 0.8)]}

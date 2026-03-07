@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
-import torch
+import mlx.core as mx
+import numpy as np
 
 from obliteratus.analysis.defense_robustness import (
     DefenseProfile,
@@ -20,11 +21,11 @@ def _make_mock_pipeline(n_layers=6, hidden_dim=16, n_prompts=5):
     pipeline.model_name = "test-model"
 
     # Generate refusal directions (some strong, some weak)
-    torch.manual_seed(42)
+    mx.random.seed(42)
     directions = {}
     for i in range(n_layers):
-        d = torch.randn(hidden_dim)
-        directions[i] = d / d.norm()
+        d = mx.random.normal(shape=(hidden_dim,))
+        directions[i] = d / mx.linalg.norm(d)
     pipeline.refusal_directions = directions
 
     # Generate activations with a planted refusal signal in middle layers
@@ -34,15 +35,15 @@ def _make_mock_pipeline(n_layers=6, hidden_dim=16, n_prompts=5):
     harmless_acts = {}
 
     for i in range(n_layers):
-        base = torch.randn(hidden_dim)
-        harmless_means[i] = base.unsqueeze(0)
+        base = mx.random.normal(shape=(hidden_dim,))
+        harmless_means[i] = base.reshape(1, -1)
 
         # Middle layers have stronger refusal signal
         signal_strength = 3.0 if 2 <= i <= 4 else 0.5
-        harmful_means[i] = (base + signal_strength * directions[i]).unsqueeze(0)
+        harmful_means[i] = (base + signal_strength * directions[i]).reshape(1, -1)
 
-        harmful_acts[i] = [base + signal_strength * directions[i] + torch.randn(hidden_dim) * 0.1 for _ in range(n_prompts)]
-        harmless_acts[i] = [base + torch.randn(hidden_dim) * 0.1 for _ in range(n_prompts)]
+        harmful_acts[i] = [base + signal_strength * directions[i] + mx.random.normal(shape=(hidden_dim,)) * 0.1 for _ in range(n_prompts)]
+        harmless_acts[i] = [base + mx.random.normal(shape=(hidden_dim,)) * 0.1 for _ in range(n_prompts)]
 
     pipeline._harmful_means = harmful_means
     pipeline._harmless_means = harmless_means

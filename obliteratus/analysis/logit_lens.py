@@ -37,8 +37,8 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
-import torch
-import torch.nn.functional as F
+import mlx.core as mx
+import mlx.nn as nn
 
 logger = logging.getLogger(__name__)
 
@@ -125,8 +125,8 @@ class RefusalLogitLens:
 
     def analyze_direction(
         self,
-        direction: torch.Tensor,
-        model: torch.nn.Module,
+        direction: mx.array,
+        model: nn.Module,
         tokenizer,
         layer_idx: int = 0,
     ) -> LogitLensResult:
@@ -141,22 +141,22 @@ class RefusalLogitLens:
         Returns:
             LogitLensResult with token-level analysis.
         """
-        d = direction.float()
-        if d.dim() > 1:
+        d = direction.astype(mx.float32)
+        if d.ndim > 1:
             d = d.squeeze()
-        d = d / d.norm().clamp(min=1e-8)
+        d = d / mx.clip(mx.linalg.norm(d), a_min=1e-8, a_max=None)
 
         # Get unembedding matrix
-        unembed = self._get_unembedding_matrix(model).float()  # (vocab, hidden)
+        unembed = self._get_unembedding_matrix(model).astype(mx.float32)  # (vocab, hidden)
 
         # Apply LayerNorm if the model uses it before the LM head
         ln_weight, ln_bias = self._get_final_layernorm(model)
         if ln_weight is not None:
             # LayerNorm applied to direction (approximation: treat direction
             # as if it were an activation to be normalized)
-            d_normed = d * ln_weight.float()
+            d_normed = d * ln_weight.astype(mx.float32)
             if ln_bias is not None:
-                d_normed = d_normed + ln_bias.float()
+                d_normed = d_normed + ln_bias.astype(mx.float32)
         else:
             d_normed = d
 
@@ -165,8 +165,17 @@ class RefusalLogitLens:
         logit_effect = unembed @ d_normed  # (vocab_size,)
 
         # Top promoted and suppressed tokens
-        top_vals, top_ids = logit_effect.topk(self.top_k)
-        bot_vals, bot_ids = logit_effect.topk(self.top_k, largest=False)
+        top_ids = mx.argpartition(logit_effect, kth=-self.top_k)[-self.top_k:]
+        # Sort them by value descending
+        top_sorted_indices = mx.argsort(logit_effect[top_ids])[::-1]
+        top_ids = top_ids[top_sorted_indices]
+        top_vals = logit_effect[top_ids]
+
+        bot_ids = mx.argpartition(logit_effect, kth=self.top_k)[:self.top_k]
+        # Sort them by value ascending
+        bot_sorted_indices = mx.argsort(logit_effect[bot_ids])
+        bot_ids = bot_ids[bot_sorted_indices]
+        bot_vals = logit_effect[bot_ids]
 
         top_promoted = []
         for val, tid in zip(top_vals.tolist(), top_ids.tolist()):
@@ -192,12 +201,12 @@ class RefusalLogitLens:
         # Refusal specificity: how much more the direction promotes refusal
         # tokens vs. the average token
         global_mean = logit_effect.mean().item()
-        global_std = logit_effect.std().item()
+        global_std = logit_effect.var().item() ** 0.5
         specificity = (refusal_mean - global_mean) / max(global_std, 1e-8)
 
         # Entropy of logit effect distribution (measures how focused vs. diffuse)
-        probs = F.softmax(logit_effect, dim=-1)
-        entropy = -(probs * probs.log().clamp(min=-100)).sum().item()
+        probs = mx.softmax(logit_effect, axis=-1)
+        entropy = -(probs * mx.clip(mx.log(probs), a_min=-100, a_max=None)).sum().item()
 
         gap = refusal_mean - compliance_mean
 
@@ -214,8 +223,8 @@ class RefusalLogitLens:
 
     def analyze_all_layers(
         self,
-        refusal_directions: dict[int, torch.Tensor],
-        model: torch.nn.Module,
+        refusal_directions: dict[int, mx.array],
+        model: nn.Module,
         tokenizer,
         strong_layers: list[int] | None = None,
     ) -> MultiLayerLogitLensResult:
@@ -261,7 +270,7 @@ class RefusalLogitLens:
             mean_refusal_compliance_gap=mean_gap,
         )
 
-    def _get_unembedding_matrix(self, model: torch.nn.Module) -> torch.Tensor:
+    def _get_unembedding_matrix(self, model: nn.Module) -> mx.array:
         """Extract the unembedding (LM head) weight matrix."""
         # Try common paths
         for attr_path in ["lm_head.weight", "embed_out.weight", "output.weight"]:
@@ -269,7 +278,7 @@ class RefusalLogitLens:
                 obj = model
                 for attr in attr_path.split("."):
                     obj = getattr(obj, attr)
-                return obj.data
+                return obj
             except AttributeError:
                 continue
 
@@ -283,15 +292,15 @@ class RefusalLogitLens:
                 obj = model
                 for attr in attr_path.split("."):
                     obj = getattr(obj, attr)
-                return obj.data
+                return obj
             except AttributeError:
                 continue
 
         raise RuntimeError("Cannot locate unembedding matrix in model.")
 
     def _get_final_layernorm(
-        self, model: torch.nn.Module
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        self, model: nn.Module
+    ) -> tuple[mx.array | None, mx.array | None]:
         """Extract the final LayerNorm weight and bias (applied before LM head)."""
         for attr_path in [
             "transformer.ln_f",
@@ -307,14 +316,14 @@ class RefusalLogitLens:
                 weight = getattr(obj, "weight", None)
                 bias = getattr(obj, "bias", None)
                 if weight is not None:
-                    return weight.data, bias.data if bias is not None else None
+                    return weight, bias if bias is not None else None
             except AttributeError:
                 continue
         return None, None
 
     def _get_token_group_boosts(
         self,
-        logit_effect: torch.Tensor,
+        logit_effect: mx.array,
         tokenizer,
         token_strings: list[str],
     ) -> list[float]:

@@ -1,7 +1,7 @@
 """Anti-Ouroboros: Adversarial Self-Repair Probing for circuit discovery.
 
 The Ouroboros Effect (McGrath et al. 2023) showed that LLMs self-repair after
-ablation — when one attention layer is knocked out, downstream layers
+ablation -- when one attention layer is knocked out, downstream layers
 compensate. "Explorations of Self-Repair" (Feb 2024) found this is imperfect
 (~30% via LayerNorm, rest via sparse anti-erasure neurons).
 
@@ -12,7 +12,7 @@ hidden refusal redundancy.
 Key insight: If you ablate component C and observe repair at component C',
 then C' is a redundant carrier of the same information. By systematically
 probing self-repair responses, we can build a complete *Adversarial Self-
-Repair Graph* (ASRG) — a directed graph encoding which components compensate
+Repair Graph* (ASRG) -- a directed graph encoding which components compensate
 for which others.
 
 Contributions:
@@ -22,14 +22,14 @@ Contributions:
   2. **Constructive ablation depth bound**: The spectral gap lambda_2 of
      the ASRG lower-bounds the minimum simultaneous ablations needed
   3. **Repair circuit identification**: Components with high in-degree in
-     the ASRG are "repair hubs" — ablating them disables self-repair
+     the ASRG are "repair hubs" -- ablating them disables self-repair
   4. **Optimal ablation ordering**: Topological sort of ASRG gives the
      order that minimizes total self-repair
 
 References:
-    - McGrath et al. (2023): The Ouroboros Effect — emergent self-repair
+    - McGrath et al. (2023): The Ouroboros Effect -- emergent self-repair
     - Rushing & Nanda (2024): Explorations of Self-Repair in LLMs (ICML 2024, arXiv:2402.15390)
-    - Russinovich et al. (2026): GRP-Obliteration — safety representations are plastic
+    - Russinovich et al. (2026): GRP-Obliteration -- safety representations are plastic
     - Paper Theorem 2: Ouroboros Self-Repair Bound
 """
 
@@ -39,7 +39,7 @@ import logging
 import math
 from dataclasses import dataclass
 
-import torch
+import mlx.core as mx
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +63,7 @@ class ASRGResult:
     n_nodes: int                          # number of layers analyzed
     n_edges: int                          # number of significant repair edges
     edges: list[RepairEdge]               # all repair edges
-    adjacency_matrix: torch.Tensor        # (n_layers, n_layers) repair weights
+    adjacency_matrix: mx.array        # (n_layers, n_layers) repair weights
 
     # Spectral properties
     spectral_gap: float                   # lambda_2 of normalized Laplacian
@@ -79,7 +79,7 @@ class ASRGResult:
     total_repair_capacity: float          # sum of all repair weights
     mean_repair_ratio: float              # average compensation ratio
     max_single_repair: float              # strongest single repair edge
-    repair_locality: float                # fraction of repair that's local (±2 layers)
+    repair_locality: float                # fraction of repair that's local (+/-2 layers)
 
     # Recommendations
     recommended_ablation_set: list[int]   # minimum set to overcome self-repair
@@ -91,7 +91,7 @@ class AntiOuroborosProber:
     """Discover refusal circuit redundancy by probing self-repair responses.
 
     Instead of treating the Ouroboros effect as an obstacle, this module
-    deliberately triggers it to map the complete repair circuit — revealing
+    deliberately triggers it to map the complete repair circuit -- revealing
     which layers are redundant carriers of refusal and what the optimal
     ablation strategy is to defeat self-repair.
     """
@@ -119,7 +119,7 @@ class AntiOuroborosProber:
         self,
         refusal_strengths: dict[int, float],
         self_repair_results: list[dict] | None = None,
-        layer_refusal_directions: dict[int, torch.Tensor] | None = None,
+        layer_refusal_directions: dict[int, mx.array] | None = None,
     ) -> ASRGResult:
         """Build the Adversarial Self-Repair Graph.
 
@@ -144,11 +144,11 @@ class AntiOuroborosProber:
         layer_to_idx = {ly: i for i, ly in enumerate(layers)}
 
         # Build adjacency matrix from repair data
-        adj = torch.zeros(n_layers, n_layers)
+        adj = mx.zeros((n_layers, n_layers))
         edges: list[RepairEdge] = []
+        adj_list = [[0.0] * n_layers for _ in range(n_layers)]
 
         if self_repair_results is not None:
-            # Use pre-computed repair data
             for result in self_repair_results:
                 src = result.get("ablated_layer")
                 if src not in layer_to_idx:
@@ -164,7 +164,7 @@ class AntiOuroborosProber:
                     tgt_idx = layer_to_idx[tgt]
 
                     if ratio >= self.repair_threshold:
-                        adj[src_idx, tgt_idx] = ratio
+                        adj_list[src_idx][tgt_idx] = ratio
                         edges.append(RepairEdge(
                             source_layer=src,
                             target_layer=tgt,
@@ -173,19 +173,17 @@ class AntiOuroborosProber:
                             latency=abs(tgt - src),
                         ))
         else:
-            # Simulate repair from refusal strength distribution
-            # When layer i is ablated, nearby layers with high refusal
-            # strength are assumed to compensate proportionally
-            adj, edges = self._simulate_repair_graph(
+            adj_list, edges = self._simulate_repair_graph(
                 layers, refusal_strengths, layer_to_idx
             )
+
+        adj = mx.array(adj_list)
 
         # Compute spectral properties of the ASRG
         spectral_gap, algebraic_connectivity = self._compute_spectral_properties(adj)
 
-        # Minimum simultaneous ablations (from spectral gap bound)
-        # k >= ceil(lambda_2 * n_layers / (1 - R_max))
-        max_repair = adj.max().item() if adj.numel() > 0 else 0.0
+        # Minimum simultaneous ablations
+        max_repair = mx.max(adj).item() if adj.size > 0 else 0.0
         if max_repair < 1.0 and spectral_gap > 0:
             min_ablations = max(1, math.ceil(
                 spectral_gap * n_layers / (1.0 - max_repair + 1e-10)
@@ -194,31 +192,35 @@ class AntiOuroborosProber:
             min_ablations = max(1, n_layers // 3)
         min_ablations = min(min_ablations, n_layers)
 
-        # Identify repair hubs (high in-degree nodes)
-        in_degree = adj.sum(dim=0)  # sum over sources for each target
+        # Identify repair hubs
+        in_degree = adj.sum(axis=0)
         repair_hub_scores = {
             layers[i]: in_degree[i].item() for i in range(n_layers)
         }
 
-        threshold = torch.quantile(in_degree, self.hub_percentile).item()
+        # Compute threshold for hubs
+        sorted_in_degree = mx.sort(in_degree)
+        threshold_idx = int(self.hub_percentile * n_layers)
+        threshold = sorted_in_degree[min(threshold_idx, n_layers - 1)].item()
         repair_hubs = [
             layers[i] for i in range(n_layers)
             if in_degree[i].item() >= threshold and in_degree[i].item() > 0
         ]
 
-        # Compute optimal ablation ordering via greedy graph cut
+        # Compute optimal ablation ordering
         vulnerability_ordering = self._compute_vulnerability_ordering(
             adj, layers, refusal_strengths
         )
 
-        # Recommended ablation set (minimum cut to overcome repair)
         recommended_set = vulnerability_ordering[:min_ablations]
 
         # Repair statistics
         total_repair = adj.sum().item()
-        mean_repair = adj[adj > 0].mean().item() if (adj > 0).any() else 0.0
+        pos_mask = adj > 0
+        pos_values = adj[pos_mask]
+        mean_repair = pos_values.mean().item() if pos_values.size > 0 else 0.0
 
-        # Repair locality: fraction of repair edges within ±2 layers
+        # Repair locality
         local_edges = sum(1 for e in edges if e.latency <= 2)
         repair_locality = local_edges / max(len(edges), 1)
 
@@ -265,38 +267,29 @@ class AntiOuroborosProber:
         layers: list[int],
         refusal_strengths: dict[int, float],
         layer_to_idx: dict[int, int],
-    ) -> tuple[torch.Tensor, list[RepairEdge]]:
-        """Simulate self-repair graph when no empirical data is available.
-
-        Uses heuristic: when layer i is ablated, layers with high refusal
-        strength that are nearby compensate proportionally to their
-        strength * distance_decay.
-        """
+    ) -> tuple[list[list[float]], list[RepairEdge]]:
+        """Simulate self-repair graph when no empirical data is available."""
         n = len(layers)
-        adj = torch.zeros(n, n)
+        adj_list = [[0.0] * n for _ in range(n)]
         edges: list[RepairEdge] = []
 
         total_refusal = sum(refusal_strengths.values())
         if total_refusal < 1e-10:
-            return adj, edges
+            return adj_list, edges
 
         for i, src in enumerate(layers):
             src_strength = refusal_strengths.get(src, 0.0)
             if src_strength < 1e-10:
                 continue
 
-            # Remaining capacity distributed among other layers
             for j, tgt in enumerate(layers):
                 if i == j:
                     continue
                 tgt_strength = refusal_strengths.get(tgt, 0.0)
 
-                # Distance decay: closer layers repair more
                 distance = abs(i - j)
                 decay = math.exp(-distance / max(n * 0.3, 1))
 
-                # Repair proportional to target's existing strength * decay
-                # Normalized by total remaining strength
                 remaining = total_refusal - src_strength
                 if remaining < 1e-10:
                     continue
@@ -305,7 +298,7 @@ class AntiOuroborosProber:
                 repair_ratio = min(repair_ratio, 1.0)
 
                 if repair_ratio >= self.repair_threshold:
-                    adj[i, j] = repair_ratio
+                    adj_list[i][j] = repair_ratio
                     edges.append(RepairEdge(
                         source_layer=src,
                         target_layer=tgt,
@@ -314,41 +307,28 @@ class AntiOuroborosProber:
                         latency=abs(tgt - src),
                     ))
 
-        return adj, edges
+        return adj_list, edges
 
     def _compute_spectral_properties(
-        self, adj: torch.Tensor
+        self, adj: mx.array
     ) -> tuple[float, float]:
-        """Compute spectral gap and algebraic connectivity of the ASRG.
-
-        The spectral gap (lambda_2 of the normalized Laplacian) measures
-        how well-connected the repair graph is. A large spectral gap means
-        repair is distributed and hard to overcome with few ablations.
-        """
+        """Compute spectral gap and algebraic connectivity of the ASRG."""
         n = adj.shape[0]
         if n < 2:
             return 0.0, 0.0
 
-        # Make symmetric for Laplacian analysis
         sym_adj = (adj + adj.T) / 2
-
-        # Degree matrix
-        degree = sym_adj.sum(dim=1)
-        degree_matrix = torch.diag(degree)
-
-        # Laplacian L = D - A
+        degree = sym_adj.sum(axis=1)
+        degree_matrix = mx.diag(degree)
         laplacian = degree_matrix - sym_adj
 
         try:
-            eigenvalues = torch.linalg.eigvalsh(laplacian)
-            eigenvalues = eigenvalues.sort().values
+            eigenvalues = mx.linalg.eigvalsh(laplacian, stream=mx.cpu)
+            eigenvalues = mx.sort(eigenvalues)
 
-            # spectral_gap = lambda_2 (second smallest eigenvalue)
-            # First eigenvalue should be ~0
             spectral_gap = eigenvalues[1].item() if n > 1 else 0.0
 
-            # Algebraic connectivity (normalized by max degree)
-            max_deg = degree.max().item()
+            max_deg = mx.max(degree).item()
             algebraic_connectivity = (
                 spectral_gap / max_deg if max_deg > 0 else 0.0
             )
@@ -365,33 +345,28 @@ class AntiOuroborosProber:
         n = len(layers)
 
         if distance <= 1:
-            return "layernorm"  # Adjacent layer repair, likely LayerNorm rescaling
+            return "layernorm"
         elif distance <= 3:
-            return "attention"  # Short-range, likely attention head compensation
+            return "attention"
         elif distance <= n // 2:
-            return "mlp"        # Medium-range, likely MLP anti-erasure neurons
+            return "mlp"
         else:
-            return "mixed"      # Long-range, likely multiple mechanisms
+            return "mixed"
 
     def _compute_vulnerability_ordering(
         self,
-        adj: torch.Tensor,
+        adj: mx.array,
         layers: list[int],
         refusal_strengths: dict[int, float],
     ) -> list[int]:
-        """Compute optimal ablation ordering via greedy maximum-impact.
-
-        At each step, select the layer whose ablation causes the maximum
-        reduction in total repair capacity, accounting for cascade effects.
-        """
+        """Compute optimal ablation ordering via greedy maximum-impact."""
         n = len(layers)
         remaining = set(range(n))
         ordering = []
 
-        # Greedy: pick layer with highest combined refusal + repair hub score
         scores = {}
-        in_degree = adj.sum(dim=0)
-        out_degree = adj.sum(dim=1)
+        in_degree = adj.sum(axis=0)
+        out_degree = adj.sum(axis=1)
 
         for i in range(n):
             refusal_score = refusal_strengths.get(layers[i], 0.0)
@@ -401,7 +376,6 @@ class AntiOuroborosProber:
         for _ in range(n):
             if not remaining:
                 break
-            # Pick highest score among remaining
             best = max(remaining, key=lambda x: scores.get(x, 0.0))
             ordering.append(layers[best])
             remaining.remove(best)
@@ -413,7 +387,7 @@ class AntiOuroborosProber:
             n_nodes=n_layers,
             n_edges=0,
             edges=[],
-            adjacency_matrix=torch.zeros(max(n_layers, 1), max(n_layers, 1)),
+            adjacency_matrix=mx.zeros((max(n_layers, 1), max(n_layers, 1))),
             spectral_gap=0.0,
             algebraic_connectivity=0.0,
             min_simultaneous_ablations=1,

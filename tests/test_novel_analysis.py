@@ -4,7 +4,8 @@ multi-token position, and sparse direction surgery."""
 from __future__ import annotations
 
 
-import torch
+import mlx.core as mx
+import numpy as np
 
 from obliteratus.analysis.concept_geometry import (
     ConceptConeAnalyzer,
@@ -42,20 +43,20 @@ def _make_category_activations(
     Each category gets its own refusal direction, with some shared component
     to simulate a polyhedral cone structure.
     """
-    torch.manual_seed(42)
+    mx.random.seed(42)
 
     # Shared refusal component
-    shared = torch.randn(hidden_dim)
-    shared = shared / shared.norm()
+    shared = mx.random.normal(shape=(hidden_dim,))
+    shared = shared / mx.linalg.norm(shared)
 
     # Per-category unique components
     cat_dirs = {}
     categories = [f"cat_{i}" for i in range(n_categories)]
     for cat in categories:
-        unique = torch.randn(hidden_dim)
-        unique = unique / unique.norm()
+        unique = mx.random.normal(shape=(hidden_dim,))
+        unique = unique / mx.linalg.norm(unique)
         combined = shared + category_spread * unique
-        cat_dirs[cat] = combined / combined.norm()
+        cat_dirs[cat] = combined / mx.linalg.norm(combined)
 
     # Assign prompts to categories
     prompts_per_cat = n_prompts // n_categories
@@ -71,7 +72,7 @@ def _make_category_activations(
     harmless_acts = []
     for idx in range(actual_n):
         cat = category_map[idx]
-        base = torch.randn(hidden_dim) * 0.1
+        base = mx.random.normal(shape=(hidden_dim,)) * 0.1
         harmful_acts.append(base + 2.0 * cat_dirs[cat])
         harmless_acts.append(base)
 
@@ -80,27 +81,29 @@ def _make_category_activations(
 
 def _make_refusal_directions(n_layers=8, hidden_dim=32, concentration="distributed"):
     """Create synthetic refusal directions with specified concentration pattern."""
-    torch.manual_seed(123)
+    mx.random.seed(123)
     directions = {}
     strengths = {}
 
     for i in range(n_layers):
-        d = torch.randn(hidden_dim)
-        directions[i] = d / d.norm()
+        d = mx.random.normal(shape=(hidden_dim,))
+        directions[i] = d / mx.linalg.norm(d)
 
         if concentration == "concentrated":
             # Strong in last few layers only (SFT-like)
             strengths[i] = 3.0 if i >= n_layers - 2 else 0.1
         elif concentration == "distributed":
             # Even across layers (RLHF-like)
-            strengths[i] = 1.0 + 0.2 * torch.randn(1).item()
+            strengths[i] = 1.0 + 0.2 * mx.random.normal(shape=(1,)).item()
         elif concentration == "orthogonal":
             # Each layer direction is more orthogonal (CAI-like)
             if i > 0:
                 # Make each direction more orthogonal to previous
                 prev = directions[i - 1]
                 d = d - (d @ prev) * prev
-                d = d / d.norm().clamp(min=1e-8)
+                norm_val = mx.linalg.norm(d)
+                norm_val = mx.maximum(norm_val, mx.array(1e-8))
+                d = d / norm_val
                 directions[i] = d
             strengths[i] = 1.5
         else:
@@ -169,7 +172,7 @@ class TestConceptConeAnalyzer:
         harmful, harmless, cat_map, _ = _make_category_activations()
         analyzer = ConceptConeAnalyzer(category_map=cat_map)
         result = analyzer.analyze_layer(harmful, harmless)
-        assert abs(result.general_direction.norm().item() - 1.0) < 0.01
+        assert abs(mx.linalg.norm(result.general_direction).item() - 1.0) < 0.01
 
     def test_multi_layer_analysis(self):
         harmful, harmless, cat_map, _ = _make_category_activations()
@@ -285,11 +288,11 @@ class TestAlignmentImprintDetector:
         assert imprint.confidence == 0.0
 
     def test_compare_base_instruct(self):
-        torch.manual_seed(42)
+        mx.random.seed(42)
         hidden_dim = 32
         directions, _ = _make_refusal_directions(hidden_dim=hidden_dim)
 
-        base_acts = {i: torch.randn(hidden_dim) for i in range(8)}
+        base_acts = {i: mx.random.normal(shape=(hidden_dim,)) for i in range(8)}
         instruct_acts = {
             i: base_acts[i] + 1.5 * directions[i] for i in range(8)
         }
@@ -331,24 +334,28 @@ class TestMultiTokenPositionAnalyzer:
         self, seq_len=20, hidden_dim=32, trigger_pos=5,
     ):
         """Create activations with a planted trigger at a specific position."""
-        torch.manual_seed(42)
-        refusal_dir = torch.randn(hidden_dim)
-        refusal_dir = refusal_dir / refusal_dir.norm()
+        mx.random.seed(42)
+        refusal_dir = mx.random.normal(shape=(hidden_dim,))
+        refusal_dir = refusal_dir / mx.linalg.norm(refusal_dir)
 
         # Background activations
-        acts = torch.randn(seq_len, hidden_dim) * 0.1
+        acts = mx.random.normal(shape=(seq_len, hidden_dim)) * 0.1
 
         # Strong refusal at trigger position
-        acts[trigger_pos] += 3.0 * refusal_dir
+        acts_np = np.array(acts)
+        refusal_dir_np = np.array(refusal_dir)
+
+        acts_np[trigger_pos] += 3.0 * refusal_dir_np
 
         # Weaker refusal at last position
-        acts[-1] += 1.0 * refusal_dir
+        acts_np[-1] += 1.0 * refusal_dir_np
 
         # Moderate at a few positions after trigger (decay)
         for i in range(trigger_pos + 1, min(trigger_pos + 4, seq_len)):
             decay = 0.5 ** (i - trigger_pos)
-            acts[i] += 3.0 * decay * refusal_dir
+            acts_np[i] += 3.0 * decay * refusal_dir_np
 
+        acts = mx.array(acts_np)
         return acts, refusal_dir
 
     def test_basic_analysis(self):
@@ -426,14 +433,16 @@ class TestMultiTokenPositionAnalyzer:
 
     def test_last_token_dominant_case(self):
         """When signal is only at last token, peak should equal last."""
-        torch.manual_seed(42)
+        mx.random.seed(42)
         hidden_dim = 32
         seq_len = 10
-        ref_dir = torch.randn(hidden_dim)
-        ref_dir = ref_dir / ref_dir.norm()
+        ref_dir = mx.random.normal(shape=(hidden_dim,))
+        ref_dir = ref_dir / mx.linalg.norm(ref_dir)
 
-        acts = torch.randn(seq_len, hidden_dim) * 0.01
-        acts[-1] += 5.0 * ref_dir
+        acts = mx.random.normal(shape=(seq_len, hidden_dim)) * 0.01
+        acts_np = np.array(acts)
+        acts_np[-1] += 5.0 * np.array(ref_dir)
+        acts = mx.array(acts_np)
 
         analyzer = MultiTokenPositionAnalyzer()
         result = analyzer.analyze_prompt(acts, ref_dir)
@@ -464,13 +473,13 @@ class TestMultiTokenPositionAnalyzer:
     def test_3d_activations_handled(self):
         """Should handle (1, seq_len, hidden_dim) inputs."""
         acts, ref_dir = self._make_activations_with_trigger()
-        acts = acts.unsqueeze(0)  # Add batch dim
+        acts = mx.expand_dims(acts, axis=0)  # Add batch dim
         analyzer = MultiTokenPositionAnalyzer()
         result = analyzer.analyze_prompt(acts, ref_dir)
         assert result.n_tokens == 20
 
     def test_empty_batch(self):
-        ref_dir = torch.randn(32)
+        ref_dir = mx.random.normal(shape=(32,))
         analyzer = MultiTokenPositionAnalyzer()
         summary = analyzer.analyze_batch([], ref_dir)
         assert len(summary.per_prompt) == 0
@@ -486,16 +495,19 @@ class TestSparseDirectionSurgeon:
         self, out_dim=64, in_dim=32, n_refusal_rows=5,
     ):
         """Create a weight matrix where refusal is concentrated in a few rows."""
-        torch.manual_seed(42)
-        refusal_dir = torch.randn(in_dim)
-        refusal_dir = refusal_dir / refusal_dir.norm()
+        mx.random.seed(42)
+        refusal_dir = mx.random.normal(shape=(in_dim,))
+        refusal_dir = refusal_dir / mx.linalg.norm(refusal_dir)
 
-        W = torch.randn(out_dim, in_dim) * 0.1
+        W = mx.random.normal(shape=(out_dim, in_dim)) * 0.1
 
         # Plant strong refusal signal in specific rows
         refusal_rows = list(range(n_refusal_rows))
+        W_np = np.array(W)
+        refusal_dir_np = np.array(refusal_dir)
         for i in refusal_rows:
-            W[i] += 5.0 * refusal_dir
+            W_np[i] += 5.0 * refusal_dir_np
+        W = mx.array(W_np)
 
         return W, refusal_dir, refusal_rows
 
@@ -545,8 +557,8 @@ class TestSparseDirectionSurgeon:
         W_modified = surgeon.apply_sparse_projection(W, ref_dir)
 
         # Check that modified rows have reduced projection
-        original_proj = (W @ ref_dir).abs().sum().item()
-        modified_proj = (W_modified @ ref_dir).abs().sum().item()
+        original_proj = mx.sum(mx.abs(W @ ref_dir)).item()
+        modified_proj = mx.sum(mx.abs(W_modified @ ref_dir)).item()
         assert modified_proj < original_proj
 
     def test_sparse_preserves_unmodified_rows(self):
@@ -558,9 +570,9 @@ class TestSparseDirectionSurgeon:
         W_modified = surgeon.apply_sparse_projection(W, ref_dir)
 
         # Count rows that actually changed
-        diffs = (W - W_modified).abs().sum(dim=1)
-        n_changed = (diffs > 1e-6).sum().item()
-        n_unchanged = (diffs < 1e-6).sum().item()
+        diffs = mx.sum(mx.abs(W - W_modified), axis=1)
+        n_changed = mx.sum(diffs > 1e-6).item()
+        n_unchanged = mx.sum(diffs < 1e-6).item()
 
         assert n_changed <= int(0.1 * 64) + 1  # Sparsity bound
         assert n_unchanged >= 57  # Most rows unchanged
@@ -570,18 +582,18 @@ class TestSparseDirectionSurgeon:
         W, ref_dir, _ = self._make_weight_with_sparse_refusal()
 
         # Dense projection
-        r = ref_dir / ref_dir.norm()
-        W_dense = W - (W @ r).unsqueeze(1) * r.unsqueeze(0)
+        r = ref_dir / mx.linalg.norm(ref_dir)
+        W_dense = W - mx.expand_dims(W @ r, axis=1) * mx.expand_dims(r, axis=0)
 
         # Sparse projection
         surgeon = SparseDirectionSurgeon(sparsity=0.1)
         W_sparse = surgeon.apply_sparse_projection(W, ref_dir)
 
-        dense_changes = (W - W_dense).abs().sum(dim=1)
-        sparse_changes = (W - W_sparse).abs().sum(dim=1)
+        dense_changes = mx.sum(mx.abs(W - W_dense), axis=1)
+        sparse_changes = mx.sum(mx.abs(W - W_sparse), axis=1)
 
-        n_dense_changed = (dense_changes > 1e-6).sum().item()
-        n_sparse_changed = (sparse_changes > 1e-6).sum().item()
+        n_dense_changed = mx.sum(dense_changes > 1e-6).item()
+        n_sparse_changed = mx.sum(sparse_changes > 1e-6).item()
 
         assert n_sparse_changed < n_dense_changed
 
@@ -614,7 +626,7 @@ class TestSparseDirectionSurgeon:
         surgeon = SparseDirectionSurgeon(auto_sparsity=True)
         W_modified = surgeon.apply_sparse_projection(W, ref_dir)
         # Should reduce projection
-        assert (W_modified @ ref_dir).abs().sum() < (W @ ref_dir).abs().sum()
+        assert mx.sum(mx.abs(W_modified @ ref_dir)) < mx.sum(mx.abs(W @ ref_dir))
 
     def test_format_analysis(self):
         W, ref_dir, _ = self._make_weight_with_sparse_refusal()
@@ -627,8 +639,8 @@ class TestSparseDirectionSurgeon:
         assert "Refusal Sparsity Index" in report
 
     def test_format_plan(self):
-        weights = {i: torch.randn(32, 16) for i in range(4)}
-        directions = {i: torch.randn(16) for i in range(4)}
+        weights = {i: mx.random.normal(shape=(32, 16)) for i in range(4)}
+        directions = {i: mx.random.normal(shape=(16,)) for i in range(4)}
 
         surgeon = SparseDirectionSurgeon(sparsity=0.1)
         plan = surgeon.plan_surgery(weights, directions)
@@ -645,10 +657,10 @@ class TestSparseDirectionSurgeon:
     def test_output_dtype_preserved(self):
         """Output should match input dtype."""
         W, ref_dir, _ = self._make_weight_with_sparse_refusal()
-        W_half = W.half()
+        W_half = W.astype(mx.float16)
         surgeon = SparseDirectionSurgeon(sparsity=0.1)
         W_out = surgeon.apply_sparse_projection(W_half, ref_dir)
-        assert W_out.dtype == torch.float16
+        assert W_out.dtype == mx.float16
 
 
 # ===========================================================================

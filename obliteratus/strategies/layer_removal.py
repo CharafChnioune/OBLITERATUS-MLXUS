@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
-import torch
+import mlx.core as mx
 
 from obliteratus.models.loader import ModelHandle
 from obliteratus.strategies.base import AblationSpec, AblationStrategy
 from obliteratus.strategies.registry import register_strategy
 from obliteratus.strategies.utils import get_layer_modules
+
+
+def _zero_tree(tree):
+    """Recursively zero all mx.array leaves in a nested dict/list."""
+    if isinstance(tree, dict):
+        return {k: _zero_tree(v) for k, v in tree.items()}
+    if isinstance(tree, list):
+        return [_zero_tree(v) for v in tree]
+    if isinstance(tree, mx.array):
+        return mx.zeros_like(tree)
+    return tree
 
 
 @register_strategy
@@ -16,8 +27,6 @@ class LayerRemovalStrategy(AblationStrategy):
 
     This is a 'soft' removal — the layer stays in the graph but becomes an
     identity-like pass-through (all weights set to zero, biases set to zero).
-    For a harder removal that physically deletes the layer from the module list,
-    see `LayerDeletionStrategy` (not yet implemented).
     """
 
     name = "layer_removal"
@@ -39,6 +48,5 @@ class LayerRemovalStrategy(AblationStrategy):
         layer_idx = spec.metadata["layer_idx"]
         layers = get_layer_modules(handle)
         layer = layers[layer_idx]
-        with torch.no_grad():
-            for param in layer.parameters():
-                param.zero_()
+        zeroed = _zero_tree(layer.parameters())
+        layer.update(zeroed)

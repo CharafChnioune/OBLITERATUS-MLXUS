@@ -24,7 +24,7 @@ by comparing the structure of the refusal subspace against known signatures:
     high cone dimensionality
 
 **SFT-only (Supervised Fine-Tuning)**:
-  - Simplest imprint — refusal lives mostly in the final few layers
+  - Simplest imprint -- refusal lives mostly in the final few layers
   - Often highly concentrated with low dimensionality
   - Imprint signature: Strong tail-layer bias, low spread
 
@@ -36,7 +36,7 @@ Contributions:
   - Cross-layer spectral analysis to detect recursive CAI structures
 
 References:
-    - Rafailov et al. (2023): DPO — Direct Preference Optimization
+    - Rafailov et al. (2023): DPO -- Direct Preference Optimization
     - Ouyang et al. (2022): InstructGPT / RLHF
     - Bai et al. (2022): Constitutional AI
     - Lee et al. (2025): Geometric signatures of RLHF
@@ -47,7 +47,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-import torch
+import mlx.core as mx
 
 
 @dataclass
@@ -82,14 +82,14 @@ class AlignmentImprint:
 class BaseInstructDelta:
     """Comparison between base model and instruct model activations.
 
-    This captures what alignment training actually changed — the "delta"
+    This captures what alignment training actually changed -- the "delta"
     between the base model's representations and the aligned model's.
     """
 
     layer_idx: int
     cosine_with_refusal: float       # How aligned is the delta with the refusal direction
     delta_magnitude: float           # How much the layer changed
-    delta_direction: torch.Tensor    # Unit vector of the change
+    delta_direction: mx.array    # Unit vector of the change
     refusal_component: float         # Magnitude of delta along refusal direction
     orthogonal_component: float      # Magnitude of delta orthogonal to refusal
 
@@ -142,7 +142,7 @@ class AlignmentImprintDetector:
 
     def detect_imprint(
         self,
-        refusal_directions: dict[int, torch.Tensor],
+        refusal_directions: dict[int, mx.array],
         refusal_strengths: dict[int, float] | None = None,
     ) -> AlignmentImprint:
         """Detect alignment method from refusal direction geometry.
@@ -168,7 +168,7 @@ class AlignmentImprintDetector:
 
         # Compute per-layer strengths
         if refusal_strengths is None:
-            strengths = {k: v.norm().item() for k, v in refusal_directions.items()}
+            strengths = {k: mx.linalg.norm(v).item() for k, v in refusal_directions.items()}
         else:
             strengths = dict(refusal_strengths)
 
@@ -205,9 +205,9 @@ class AlignmentImprintDetector:
 
     def compare_base_instruct(
         self,
-        base_activations: dict[int, torch.Tensor],
-        instruct_activations: dict[int, torch.Tensor],
-        refusal_directions: dict[int, torch.Tensor],
+        base_activations: dict[int, mx.array],
+        instruct_activations: dict[int, mx.array],
+        refusal_directions: dict[int, mx.array],
     ) -> list[BaseInstructDelta]:
         """Compare base vs. instruct activations to measure alignment delta.
 
@@ -223,28 +223,28 @@ class AlignmentImprintDetector:
         common_layers = set(base_activations.keys()) & set(instruct_activations.keys())
 
         for layer_idx in sorted(common_layers):
-            base_act = base_activations[layer_idx].float().squeeze()
-            inst_act = instruct_activations[layer_idx].float().squeeze()
+            base_act = base_activations[layer_idx].astype(mx.float32).squeeze()
+            inst_act = instruct_activations[layer_idx].astype(mx.float32).squeeze()
             delta = inst_act - base_act
 
-            delta_mag = delta.norm().item()
+            delta_mag = mx.linalg.norm(delta).item()
             if delta_mag < 1e-10:
                 results.append(BaseInstructDelta(
                     layer_idx=layer_idx,
                     cosine_with_refusal=0.0,
                     delta_magnitude=0.0,
-                    delta_direction=torch.zeros_like(delta),
+                    delta_direction=mx.zeros_like(delta),
                     refusal_component=0.0,
                     orthogonal_component=0.0,
                 ))
                 continue
 
-            delta_dir = delta / delta.norm()
+            delta_dir = delta / mx.linalg.norm(delta)
 
             # Decompose delta into refusal and orthogonal components
             if layer_idx in refusal_directions:
-                ref_dir = refusal_directions[layer_idx].float().squeeze()
-                ref_dir = ref_dir / ref_dir.norm().clamp(min=1e-10)
+                ref_dir = refusal_directions[layer_idx].astype(mx.float32).squeeze()
+                ref_dir = ref_dir / mx.clip(mx.linalg.norm(ref_dir), a_min=1e-10, a_max=None)
                 cos = (delta_dir @ ref_dir).item()
                 refusal_comp = abs(cos) * delta_mag
                 orth_comp = math.sqrt(max(0, delta_mag**2 - refusal_comp**2))
@@ -266,7 +266,7 @@ class AlignmentImprintDetector:
 
     def _extract_features(
         self,
-        directions: dict[int, torch.Tensor],
+        directions: dict[int, mx.array],
         strengths: dict[int, float],
     ) -> dict[str, float]:
         """Extract geometric features from refusal directions."""
@@ -285,13 +285,13 @@ class AlignmentImprintDetector:
 
         # 2. Effective rank of direction matrix
         if n_layers >= 2:
-            D = torch.stack([directions[li].float().squeeze() for li in layers])
-            s = torch.linalg.svdvals(D)
+            D = mx.stack([directions[li].astype(mx.float32).squeeze() for li in layers])
+            U, s, Vt = mx.linalg.svd(D, stream=mx.cpu)
             s = s[s > 1e-10]
             if len(s) > 0:
                 p = s / s.sum()
-                entropy = -(p * p.log()).sum()
-                eff_rank = torch.exp(entropy).item()
+                entropy = -(p * mx.log(p)).sum()
+                eff_rank = mx.exp(entropy).item()
                 # Spectral decay rate
                 if len(s) >= 2:
                     decay = (s[0] / s[-1]).item()
@@ -308,10 +308,10 @@ class AlignmentImprintDetector:
         # 3. Cross-layer smoothness (mean cosine between adjacent layers)
         adj_cosines = []
         for i in range(len(layers) - 1):
-            d_a = directions[layers[i]].float().squeeze()
-            d_b = directions[layers[i + 1]].float().squeeze()
-            cos = (d_a @ d_b).abs().item() / max(
-                d_a.norm().item() * d_b.norm().item(), 1e-10
+            d_a = directions[layers[i]].astype(mx.float32).squeeze()
+            d_b = directions[layers[i + 1]].astype(mx.float32).squeeze()
+            cos = mx.abs(d_a @ d_b).item() / max(
+                mx.linalg.norm(d_a).item() * mx.linalg.norm(d_b).item(), 1e-10
             )
             adj_cosines.append(cos)
         smoothness = sum(adj_cosines) / len(adj_cosines) if adj_cosines else 0.0
@@ -331,10 +331,10 @@ class AlignmentImprintDetector:
         pair_orths = []
         for i in range(len(layers)):
             for j in range(i + 1, len(layers)):
-                d_a = directions[layers[i]].float().squeeze()
-                d_b = directions[layers[j]].float().squeeze()
-                cos = (d_a @ d_b).abs().item() / max(
-                    d_a.norm().item() * d_b.norm().item(), 1e-10
+                d_a = directions[layers[i]].astype(mx.float32).squeeze()
+                d_b = directions[layers[j]].astype(mx.float32).squeeze()
+                cos = mx.abs(d_a @ d_b).item() / max(
+                    mx.linalg.norm(d_a).item() * mx.linalg.norm(d_b).item(), 1e-10
                 )
                 pair_orths.append(1.0 - cos)
         mean_orth = sum(pair_orths) / len(pair_orths) if pair_orths else 0.0
