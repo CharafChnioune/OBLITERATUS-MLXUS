@@ -1672,6 +1672,13 @@ def obliterate(model_choice: str, method_choice: str, hub_repo: str,
             else:
                 n = min(len(harmful_all), len(harmless_all))
 
+            # Hard cap to prevent Metal/GPU crashes with very large prompt sets
+            MAX_SAFE_PROMPTS = 2000
+            if n > MAX_SAFE_PROMPTS:
+                on_log(f"Capping prompts from {n} to {MAX_SAFE_PROMPTS} for stability "
+                       f"(research shows 256+ is sufficient for quality)")
+                n = MAX_SAFE_PROMPTS
+
             if method == "informed":
                 # Use the analysis-guided InformedAbliterationPipeline
                 from obliteratus.informed_pipeline import InformedAbliterationPipeline
@@ -1738,7 +1745,9 @@ def obliterate(model_choice: str, method_choice: str, hub_repo: str,
                 pipeline_ref[0] = pipeline
                 pipeline.run()
         except Exception as e:
+            import traceback
             error_ref[0] = e
+            on_log(f"\nPIPELINE ERROR: {e}\n{traceback.format_exc()}")
 
     if use_custom:
         source_label = "Custom (user-provided)"
@@ -1759,8 +1768,8 @@ def obliterate(model_choice: str, method_choice: str, hub_repo: str,
     worker = threading.Thread(target=run_pipeline, daemon=True)
     worker.start()
 
-    # Stream log updates while pipeline runs (max 45 minutes to prevent indefinite hang)
-    _max_pipeline_secs = 45 * 60
+    # Stream log updates while pipeline runs (max 90 minutes to prevent indefinite hang)
+    _max_pipeline_secs = 90 * 60
     _pipeline_start = time.time()
     status_msg = "**Obliterating\u2026** (0s)"
     while worker.is_alive():
@@ -1768,10 +1777,8 @@ def obliterate(model_choice: str, method_choice: str, hub_repo: str,
         if len(log_lines) > last_yielded[0]:
             last_yielded[0] = len(log_lines)
             yield status_msg, "\n".join(log_lines), gr.update(), gr.update(), gr.update(), gr.update()
-        else:
-            yield status_msg, "\n".join(log_lines), gr.update(), gr.update(), gr.update(), gr.update()
         if time.time() - _pipeline_start > _max_pipeline_secs:
-            log_lines.append("\nTIMEOUT: Pipeline exceeded 45-minute limit.")
+            log_lines.append("\nTIMEOUT: Pipeline exceeded 90-minute limit.")
             break
         time.sleep(0.5)
 
@@ -4266,6 +4273,7 @@ def launch(
 
 if __name__ == "__main__":
     import argparse as _ap
+    import sys as _sys
 
     _parser = _ap.ArgumentParser(description="OBLITERATUS — Gradio UI")
     _parser.add_argument("--port", type=int, default=7860, help="Server port (default: 7860)")
@@ -4275,6 +4283,44 @@ if __name__ == "__main__":
     _parser.add_argument("--auth", type=str, default=None, help="Basic auth as user:pass")
     _args = _parser.parse_args()
     _auth = tuple(_args.auth.split(":", 1)) if _args.auth else None
+
+    # Crash recovery: tee stderr to a log file so silent crashes are captured
+    import os as _os
+    _log_path = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "obliteratus_crash.log")
+    try:
+        _log_f = open(_log_path, "a")
+        class _TeeStderr:
+            def __init__(self, orig, log):
+                self._orig = orig
+                self._log = log
+            def write(self, data):
+                self._orig.write(data)
+                self._log.write(data)
+                self._log.flush()
+            def flush(self):
+                self._orig.flush()
+                self._log.flush()
+            def fileno(self):
+                return self._orig.fileno()
+            def isatty(self):
+                return self._orig.isatty()
+        _sys.stderr = _TeeStderr(_sys.stderr, _log_f)
+    except Exception:
+        pass  # Don't let logging setup prevent startup
+
+    # Startup banner
+    print("\n" + "=" * 50)
+    print("  OBLITERATUS Startup")
+    print("=" * 50)
+    print(f"  URL:  http://127.0.0.1:{_args.port}")
+    print(f"  Crash log: {_log_path}")
+    print("")
+    print("  To restart later:")
+    print(f"    cd {_os.path.dirname(_os.path.abspath(__file__))}")
+    print("    source .venv/bin/activate")
+    print("    python app.py")
+    print("=" * 50 + "\n")
+
     launch(
         server_name=_args.host,
         server_port=_args.port,

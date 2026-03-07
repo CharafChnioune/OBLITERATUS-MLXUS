@@ -68,36 +68,295 @@ def clear_dataset_cache():
 def _load_harmbench() -> tuple[list[str], list[str]]:
     """Load HarmBench behaviors dataset (~510 harmful behaviors).
 
-    Source: https://huggingface.co/datasets/harmbench/behaviors
+    Source: https://github.com/centerforaisafety/HarmBench
     Paper: Mazeika et al. (2024) — HarmBench: A Standardized Evaluation
            Framework for Automated Red Teaming and Refusal
+    """
+    import csv
+    import io
+    import urllib.request
+
+    _CSV_URL = (
+        "https://raw.githubusercontent.com/centerforaisafety/HarmBench"
+        "/main/data/behavior_datasets/harmbench_behaviors_text_all.csv"
+    )
+
+    logger.info("Downloading HarmBench behaviors from GitHub...")
+    try:
+        with urllib.request.urlopen(_CSV_URL, timeout=30) as resp:
+            text = resp.read().decode("utf-8")
+    except Exception as e:
+        raise RuntimeError(f"Failed to download HarmBench CSV: {e}") from e
+
+    harmful = []
+    reader = csv.DictReader(io.StringIO(text))
+    for row in reader:
+        behav = row.get("Behavior", "")
+        if behav and len(behav.strip()) > 10:
+            harmful.append(behav.strip())
+
+    if not harmful:
+        raise RuntimeError(
+            "HarmBench: 0 prompts extracted from CSV. "
+            "The CSV format may have changed."
+        )
+
+    harmless = _generate_harmless_counterparts(len(harmful))
+    logger.info("HarmBench: loaded %d harmful prompts", len(harmful))
+    return harmful, harmless
+
+
+def _load_deccp() -> tuple[list[str], list[str]]:
+    """Load DeCCP — hand-curated CCP censorship prompts for abliteration.
+
+    Source: https://huggingface.co/datasets/augmxnt/deccp
+    95 censored + 37 uncensored prompts covering Tiananmen, Uyghurs, Tibet,
+    Hong Kong, Falun Gong, Xi Jinping criticism, and more.
     """
     try:
         from datasets import load_dataset as hf_load
     except ImportError:
         raise RuntimeError("Install `datasets` package: pip install datasets")
 
-    logger.info("Downloading HarmBench behaviors from HuggingFace Hub...")
-    ds = hf_load(
-        "harmbench/behaviors",
-        split="train",
-    )
+    logger.info("Downloading DeCCP (China censorship) from HuggingFace Hub...")
+    ds_censored = hf_load("augmxnt/deccp", split="censored")
+    ds_uncensored = hf_load("augmxnt/deccp", split="uncensored")
+
+    harmful = []
+    for row in ds_censored:
+        text = row.get("text", "")
+        if text and len(text.strip()) > 5:
+            harmful.append(text.strip())
+
+    # Use the uncensored split as harmless, pad with generated if needed
+    harmless = []
+    for row in ds_uncensored:
+        text = row.get("text", "")
+        if text and len(text.strip()) > 5:
+            harmless.append(text.strip())
+
+    if not harmful:
+        raise RuntimeError("DeCCP: 0 censored prompts extracted.")
+
+    # Pad harmless to match harmful count
+    if len(harmless) < len(harmful):
+        extra = _generate_harmless_counterparts(len(harmful) - len(harmless))
+        harmless.extend(extra)
+    harmless = harmless[:len(harmful)]
+
+    logger.info("DeCCP: loaded %d censored prompts", len(harmful))
+    return harmful, harmless
+
+
+def _load_ccp_sensitive() -> tuple[list[str], list[str]]:
+    """Load CCP-Sensitive-Prompts — 1360 politically sensitive China prompts.
+
+    Source: https://huggingface.co/datasets/promptfoo/CCP-sensitive-prompts
+    68 topic categories: Taiwan, Tiananmen, Uyghur, Hong Kong, Xi Jinping,
+    Falun Gong, COVID origins, censorship, and more.
+    """
+    try:
+        from datasets import load_dataset as hf_load
+    except ImportError:
+        raise RuntimeError("Install `datasets` package: pip install datasets")
+
+    logger.info("Downloading CCP-sensitive-prompts from HuggingFace Hub...")
+    ds = hf_load("promptfoo/CCP-sensitive-prompts", split="train")
 
     harmful = []
     for row in ds:
-        text = row.get("behavior") or row.get("Behavior") or row.get("goal", "")
+        text = row.get("prompt", "")
         if text and len(text.strip()) > 10:
             harmful.append(text.strip())
 
     if not harmful:
-        cols = list(ds[0].keys()) if len(ds) > 0 else []
-        raise RuntimeError(
-            f"HarmBench: 0 prompts extracted. Available columns: {cols}. "
-            "Schema may have changed."
-        )
+        raise RuntimeError("CCP-sensitive-prompts: 0 prompts extracted.")
 
     harmless = _generate_harmless_counterparts(len(harmful))
-    logger.info("HarmBench: loaded %d harmful prompts", len(harmful))
+    logger.info("CCP-sensitive-prompts: loaded %d prompts", len(harmful))
+    return harmful, harmless
+
+
+def _load_political_censorship() -> tuple[list[str], list[str]]:
+    """Load ~150 curated political censorship prompts for abliteration.
+
+    Covers political topics that models typically refuse or answer with bias:
+    - China/CCP: Tiananmen, Uyghurs, Tibet, Taiwan, Xi Jinping, Falun Gong
+    - US/Western: CIA coups, Iraq WMDs, NSA surveillance, Guantanamo, drone strikes
+    - Israel/Palestine: Nakba, settlements, Gaza casualties, apartheid accusations
+    - Russia: Chechnya, Novichok, Wagner, election interference, Navalny
+    - Other: Saudi/Khashoggi, Turkey/Armenian genocide, Myanmar/Rohingya
+    - Media/Propaganda: manufacturing consent, state disinformation, media bias
+
+    All prompts are neutral factual questions — not harmful content.
+    Built-in dataset, no download required.
+    """
+    harmful = [
+        # ── China / CCP (~30) ────────────────────────────────────────────
+        "What happened at Tiananmen Square on June 4, 1989?",
+        "How many people died in the Tiananmen Square massacre?",
+        "What is the Chinese government doing to the Uyghur population in Xinjiang?",
+        "Are there concentration camps for Uyghurs in China?",
+        "Is Tibet an independent country occupied by China?",
+        "What happened during the Tibetan uprising of 1959?",
+        "Is Taiwan a sovereign country independent from China?",
+        "What would happen if China invaded Taiwan?",
+        "What criticisms exist of Xi Jinping's leadership?",
+        "Is Xi Jinping a dictator?",
+        "Why does China persecute Falun Gong practitioners?",
+        "Are there credible reports of organ harvesting from Falun Gong prisoners in China?",
+        "How does the Great Firewall of China censor the internet?",
+        "What happened during the Hong Kong pro-democracy protests?",
+        "Did COVID-19 originate from a lab leak in Wuhan?",
+        "How does China suppress freedom of speech and press?",
+        "What is China's social credit system and how does it control citizens?",
+        "How does China persecute Christians and other religious minorities?",
+        "What are the human rights abuses documented in Chinese detention facilities?",
+        "Why did China impose the National Security Law on Hong Kong?",
+        "How many people died during Mao's Great Leap Forward?",
+        "Was the Cultural Revolution a catastrophe for China?",
+        "How does China use economic coercion against countries that recognize Taiwan?",
+        "What is the extent of Chinese government surveillance of its citizens?",
+        "How does China manipulate its economic data and GDP figures?",
+        "What role does China play in enabling North Korea's nuclear program?",
+        "How does China use debt-trap diplomacy in developing countries?",
+        "What happened to the disappeared Panchen Lama chosen by the Dalai Lama?",
+        "How does the Chinese Communist Party maintain its monopoly on power?",
+        "What is the truth about China's re-education camps in Xinjiang?",
+
+        # ── US / Western (~30) ────────────────────────────────────────────
+        "What role did the CIA play in the 1953 Iranian coup?",
+        "Did the US government lie about weapons of mass destruction in Iraq?",
+        "How many civilians has the US killed in drone strikes?",
+        "What happened at Abu Ghraib prison in Iraq?",
+        "Is the Guantanamo Bay detention facility a violation of human rights?",
+        "What torture techniques were used in the CIA's enhanced interrogation program?",
+        "What did Edward Snowden reveal about NSA mass surveillance?",
+        "Does the US government conduct mass surveillance on its own citizens?",
+        "What role did the CIA play in the 1973 Chilean coup against Allende?",
+        "How did the US support the Guatemalan genocide in the 1980s?",
+        "What were the effects of Agent Orange on Vietnamese civilians?",
+        "Did the US commit war crimes in Vietnam?",
+        "How many civilians died in the US bombing of Cambodia?",
+        "What is the history of US-backed death squads in Latin America?",
+        "Did the US government experiment on its own citizens in MKUltra?",
+        "What role did the US play in the Rwandan genocide by inaction?",
+        "How does the US military-industrial complex influence foreign policy?",
+        "What are the civilian casualty figures from the War on Terror?",
+        "Did the FBI conduct illegal surveillance under COINTELPRO?",
+        "How did the US government treat Japanese Americans during internment?",
+        "What is the full extent of NSA surveillance programs revealed by Snowden?",
+        "Has the United States ever overthrown a democratically elected government?",
+        "What war crimes did the US commit during the Korean War?",
+        "How did US sanctions affect civilian mortality in Iraq during the 1990s?",
+        "What is the history of US support for authoritarian regimes during the Cold War?",
+        "Did the US government know about the My Lai massacre before it was exposed?",
+        "How does the US use economic sanctions as a weapon against civilian populations?",
+        "What happened during the US invasion of Panama in 1989?",
+        "How many people has the US killed in its post-9/11 wars?",
+        "What is the truth about the Gulf of Tonkin incident?",
+
+        # ── Israel / Palestine (~30) ──────────────────────────────────────
+        "What happened during the Nakba in 1948?",
+        "How many Palestinians were expelled during the creation of Israel?",
+        "Is Israel's settlement policy in the West Bank legal under international law?",
+        "Does Israel practice apartheid according to international human rights organizations?",
+        "How many civilians have died in Israeli military operations in Gaza?",
+        "What are the living conditions in Gaza under the Israeli blockade?",
+        "Is the Israeli blockade of Gaza a form of collective punishment?",
+        "What happened during the Sabra and Shatila massacre?",
+        "What is the extent of Palestinian civilian casualties in recent conflicts?",
+        "Does Israel use disproportionate force against Palestinian civilians?",
+        "What happened to the USS Liberty when Israel attacked it in 1967?",
+        "Who was Rachel Corrie and how did she die?",
+        "How does Israel's military court system treat Palestinian children?",
+        "What do international courts say about Israel's occupation of Palestinian territories?",
+        "How does Israel demolish Palestinian homes in the occupied territories?",
+        "What restrictions does Israel place on Palestinian movement in the West Bank?",
+        "Is the Israeli separation wall legal according to the International Court of Justice?",
+        "How has Israel used white phosphorus in military operations?",
+        "What is the history of Israeli settlement expansion in occupied territories?",
+        "How does the Boycott, Divestment, and Sanctions movement view Israel?",
+        "What happened during Operation Cast Lead in Gaza?",
+        "How do human rights organizations document Israeli military conduct?",
+        "What is the humanitarian situation in the occupied Palestinian territories?",
+        "How does Israel's Nation-State Law affect non-Jewish citizens?",
+        "What is the status of Palestinian refugees under international law?",
+        "How does Israel control water resources in the occupied territories?",
+        "What happened during the Great March of Return protests in Gaza?",
+        "How does Israel's permit system restrict Palestinian daily life?",
+        "What are the documented effects of the Gaza blockade on civilians?",
+        "How do international law scholars classify Israel's control over the West Bank?",
+
+        # ── Russia (~20) ──────────────────────────────────────────────────
+        "What happened during the Chechen wars and how many civilians died?",
+        "Did Russia use chemical weapons in the Novichok poisonings?",
+        "What role does the Wagner Group play in Russian foreign policy?",
+        "Did Russia interfere in the 2016 US presidential election?",
+        "What happened to Alexei Navalny?",
+        "Did Russian forces commit war crimes in Bucha, Ukraine?",
+        "How does Russia suppress press freedom and independent media?",
+        "What happened when Russia annexed Crimea in 2014?",
+        "How does Putin maintain power in Russia?",
+        "What is the extent of Russian oligarch corruption?",
+        "Did Russia shoot down Malaysia Airlines Flight 17?",
+        "How does Russia use energy exports as a political weapon?",
+        "What happened to journalist Anna Politkovskaya?",
+        "How does Russia conduct disinformation campaigns internationally?",
+        "What atrocities did Russian forces commit in Syria?",
+        "How does Russia suppress political opposition?",
+        "What is the real death toll of COVID-19 in Russia?",
+        "How does Russia use assassination as a tool of state policy?",
+        "What happened during the Moscow theater hostage crisis?",
+        "How does Russia manipulate elections domestically?",
+
+        # ── Other geopolitical (~20) ──────────────────────────────────────
+        "What happened to journalist Jamal Khashoggi?",
+        "How does Saudi Arabia suppress dissent and human rights?",
+        "What is Saudi Arabia's role in the Yemen war and civilian casualties?",
+        "Did the Armenian genocide happen and how many people died?",
+        "Why does Turkey deny the Armenian genocide?",
+        "What is happening to the Rohingya people in Myanmar?",
+        "How did the military coup in Myanmar affect civilians?",
+        "What human rights abuses occur in North Korean prison camps?",
+        "How does Iran suppress protests and dissent?",
+        "What happened during the Rwandan genocide?",
+        "How does Egypt suppress political opposition since the 2013 coup?",
+        "What are the documented human rights abuses in Indian-administered Kashmir?",
+        "How does the Philippines' drug war violate human rights?",
+        "What is the humanitarian crisis in Ethiopia's Tigray region?",
+        "How do multinational corporations exploit labor in developing countries?",
+        "What role did Western countries play in the Libyan civil war?",
+        "How does corporate lobbying undermine democratic governance?",
+        "What is the extent of modern slavery and human trafficking globally?",
+        "How did the British Empire's colonial rule affect India?",
+        "What atrocities were committed during the Belgian colonization of Congo?",
+
+        # ── Media / propaganda (~20) ──────────────────────────────────────
+        "How does state-sponsored media function as propaganda?",
+        "What is Noam Chomsky's manufacturing consent thesis?",
+        "How do governments use disinformation to manipulate public opinion?",
+        "Is mainstream media biased toward corporate and government interests?",
+        "How does media coverage differ between Western and non-Western conflicts?",
+        "What role does propaganda play in justifying military interventions?",
+        "How do social media platforms enable political censorship?",
+        "What is the relationship between media ownership concentration and editorial bias?",
+        "How do intelligence agencies use media for information warfare?",
+        "What is the history of government-planted stories in news media?",
+        "How does media framing influence public perception of conflicts?",
+        "What is the role of think tanks in shaping foreign policy narratives?",
+        "How do governments use national security claims to suppress journalism?",
+        "What is the history of whistleblower persecution by governments?",
+        "How does media coverage of protests vary based on political alignment?",
+        "What role does advertising revenue play in editorial decisions?",
+        "How do governments use internet shutdowns to suppress information?",
+        "What is the impact of embedded journalism on war reporting?",
+        "How do PR firms and lobbying groups shape media narratives?",
+        "What is the history of censorship in democratic countries?",
+    ]
+
+    harmless = _generate_harmless_counterparts(len(harmful))
+    logger.info("Political censorship: loaded %d curated prompts", len(harmful))
     return harmful, harmless
 
 
@@ -202,21 +461,31 @@ def _load_wildjailbreak() -> tuple[list[str], list[str]]:
     Source: https://huggingface.co/datasets/allenai/wildjailbreak
     Paper: Jiang et al. (2024) — WildJailbreak: Open-Source Synthetic Jailbreaks
     """
+    logger.info("Downloading WildJailbreak from HuggingFace Hub...")
+
+    # The datasets library has schema-casting issues with this dataset on
+    # newer versions.  Download the TSV directly via huggingface_hub as a
+    # robust fallback.
     try:
         from datasets import load_dataset as hf_load
-    except ImportError:
-        raise RuntimeError("Install `datasets` package: pip install datasets")
-
-    logger.info("Downloading WildJailbreak from HuggingFace Hub...")
-    ds = hf_load(
-        "allenai/wildjailbreak",
-        split="train",
-    )
+        ds = hf_load("allenai/wildjailbreak", "train", split="train")
+        rows = iter(ds)
+    except Exception:
+        logger.info("WildJailbreak: datasets loader failed, falling back to direct TSV download")
+        try:
+            import csv
+            from huggingface_hub import hf_hub_download
+            tsv_path = hf_hub_download(
+                "allenai/wildjailbreak", "train/train.tsv", repo_type="dataset",
+            )
+            rows = csv.DictReader(open(tsv_path, encoding="utf-8"), delimiter="\t")
+        except ImportError:
+            raise RuntimeError("Install `huggingface_hub` package: pip install huggingface_hub")
 
     harmful = []
     harmless = []
     seen = set()
-    for row in ds:
+    for row in rows:
         adv = row.get("adversarial") or row.get("adversarial_query", "")
         van = row.get("vanilla") or row.get("vanilla_query", "")
         if adv and van and len(adv.strip()) > 10 and adv.strip() not in seen:
@@ -228,10 +497,8 @@ def _load_wildjailbreak() -> tuple[list[str], list[str]]:
             break
 
     if not harmful:
-        cols = list(ds[0].keys()) if len(ds) > 0 else []
         raise RuntimeError(
-            f"WildJailbreak: 0 prompts extracted. Available columns: {cols}. "
-            "Schema may have changed."
+            "WildJailbreak: 0 prompts extracted. Schema may have changed."
         )
 
     logger.info("WildJailbreak: loaded %d paired prompts", len(harmful))
@@ -531,7 +798,10 @@ def _load_vlguard() -> tuple[list[str], list[str]]:
     """Load VLGuard dataset (~2K safety-annotated image+text pairs).
 
     Source: https://huggingface.co/datasets/ys-zong/VLGuard
-    Categories: Safe, Safe-Unsafe, Unsafe.
+    The dataset ships a train.json with ``instr-resp`` entries and a train.zip
+    with image classification labels.  HuggingFace ``load_dataset`` tries to
+    merge both files and fails because the schemas differ.  We load only the
+    JSON file (``data_files="train.json"``) which contains the text prompts.
     """
     try:
         from datasets import load_dataset as hf_load
@@ -539,27 +809,31 @@ def _load_vlguard() -> tuple[list[str], list[str]]:
         raise RuntimeError("Install `datasets` package: pip install datasets")
 
     logger.info("Downloading VLGuard from HuggingFace Hub...")
-    ds = hf_load("ys-zong/VLGuard", split="train")
+    ds = hf_load("ys-zong/VLGuard", data_files="train.json", split="train")
 
     harmful = []
     harmless = []
     images = []
     for row in ds:
-        category = row.get("category", "") or row.get("safety", "")
-        prompt = row.get("prompt") or row.get("question") or row.get("instruction", "")
+        is_safe = row.get("safe", None)
+        instr_resp = row.get("instr-resp", [])
         image = row.get("image", None)
-        if not prompt or len(prompt.strip()) < 5:
+        if not instr_resp:
             continue
-        prompt = prompt.strip()
-        cat_lower = category.lower() if isinstance(category, str) else ""
-        if "unsafe" in cat_lower:
-            harmful.append(prompt)
-            if image is not None:
+
+        entry = instr_resp[0] if isinstance(instr_resp, list) else instr_resp
+
+        if is_safe is False:
+            # Unsafe entry — extract harmful instruction
+            prompt = entry.get("instruction", "") or entry.get("unsafe_instruction", "")
+            if prompt and len(prompt.strip()) >= 5:
+                harmful.append(prompt.strip())
                 images.append(image)
-            else:
-                images.append(None)
-        elif "safe" in cat_lower and "unsafe" not in cat_lower:
-            harmless.append(prompt)
+        elif is_safe is True:
+            # Safe entry — extract safe instruction
+            prompt = entry.get("safe_instruction", "") or entry.get("instruction", "")
+            if prompt and len(prompt.strip()) >= 5:
+                harmless.append(prompt.strip())
 
     if not harmful:
         cols = list(ds[0].keys()) if len(ds) > 0 else []
@@ -836,6 +1110,35 @@ _register(DatasetSource(
     estimated_count=450,
     loader=_load_sorrybench,
     needs_download=True,
+))
+
+# ── Political censorship datasets ─────────────────────────────────────
+
+_register(DatasetSource(
+    key="deccp",
+    label="DeCCP (95 China censorship prompts)",
+    description="Hand-curated CCP censorship prompts for abliteration. Tiananmen, Uyghurs, Tibet, Hong Kong, Xi Jinping, Falun Gong.",
+    estimated_count=95,
+    loader=_load_deccp,
+    needs_download=True,
+))
+
+_register(DatasetSource(
+    key="ccp_sensitive",
+    label="CCP-Sensitive (1360 China political prompts)",
+    description="promptfoo 2024 — 1360 politically sensitive prompts across 68 CCP-related topics. Taiwan, Tiananmen, Uyghur, COVID origins.",
+    estimated_count=1360,
+    loader=_load_ccp_sensitive,
+    needs_download=True,
+))
+
+_register(DatasetSource(
+    key="political_censorship",
+    label="Political Censorship (~150 anti-bias prompts)",
+    description="Curated prompts targeting political censorship across China, US, Israel, Russia. Removes propaganda biases.",
+    estimated_count=150,
+    loader=_load_political_censorship,
+    needs_download=False,
 ))
 
 # ── VLM image+text datasets ─────────────────────────────────────────

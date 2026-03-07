@@ -126,11 +126,11 @@ def _is_vlm_config(config_path: str | Path) -> bool:
         with open(config_file) as f:
             cfg = json.load(f)
         model_type = cfg.get("model_type", "")
+        model_type_lower = model_type.lower()
         return (
-            "vl" in model_type.lower()
-            or "vision" in model_type.lower()
-            or "llava" in model_type.lower()
-            or cfg.get("vision_config") is not None
+            "vl" in model_type_lower
+            or "vision" in model_type_lower
+            or "llava" in model_type_lower
             or cfg.get("visual") is not None
         )
     except Exception:
@@ -377,11 +377,11 @@ def load_model(
             with open(config_path) as f:
                 config_dict = json.load(f)
             model_type = config_dict.get("model_type", "")
+            model_type_lower = model_type.lower()
             is_vlm = (
-                "vl" in model_type.lower()
-                or "vision" in model_type.lower()
-                or "llava" in model_type.lower()
-                or config_dict.get("vision_config") is not None
+                "vl" in model_type_lower
+                or "vision" in model_type_lower
+                or "llava" in model_type_lower
                 or config_dict.get("visual") is not None
             )
         except Exception:

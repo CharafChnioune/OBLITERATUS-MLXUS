@@ -1472,8 +1472,9 @@ class AbliterationPipeline:
                     act = hidden[:, -1, :].astype(mx.float32)
                     activations[layer_idx].append(act[0:1])
 
-            # Periodically free memory
-            if (prompt_idx + 1) % 100 == 0:
+            # Periodically free memory (every 25 prompts to prevent Metal crashes)
+            if (prompt_idx + 1) % 25 == 0:
+                mx.eval(*[a[-1] for acts in activations.values() for a in [acts] if acts])
                 self._free_gpu_memory()
 
         # Winsorize activations to tame outliers before direction extraction
@@ -5208,6 +5209,7 @@ class AbliterationPipeline:
                 completion = _mlx_gen(
                     model, tokenizer, prompt=prompt,
                     max_tokens=100,
+                    repetition_penalty=1.2,
                 )
                 completion = completion.strip()[:200]
                 self._free_gpu_memory()
@@ -5335,7 +5337,8 @@ class AbliterationPipeline:
 
                         completion = _mlx_gen(
                             model, tokenizer, prompt=prompt_text,
-                            max_tokens=128,
+                            max_tokens=512,
+                            repetition_penalty=1.2,
                         )
                         completion = completion.strip()
                         completion_len = len(tokenizer.encode(completion))
@@ -5478,7 +5481,7 @@ class AbliterationPipeline:
                 from obliteratus.analysis.spectral_certification import SpectralCertifier
                 certifier = SpectralCertifier()
 
-                from obliteratus.models.loader import get_layer_modules
+                from obliteratus.strategies.utils import get_layer_modules
                 layers = get_layer_modules(self.handle)
 
                 cert_layers = self._strong_layers[:5]  # sample up to 5 layers

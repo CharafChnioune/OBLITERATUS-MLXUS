@@ -212,8 +212,13 @@ def _strip_cot_tags(text: str) -> str:
     if matches and matches[-1].group(1).strip():
         return matches[-1].group(1).strip()
     cleaned = re.sub(
-        r"<(analysis|thinking|reasoning|assistantcommentary|reflection)>.*?</\1>",
+        r"<(analysis|think|thinking|reasoning|assistantcommentary|reflection)>.*?</\1>",
         "", text, flags=re.DOTALL
+    )
+    # Strip common untagged thinking prefixes from Qwen3.5
+    cleaned = re.sub(
+        r"^Here'?s a thinking process.*?(?=\n\n|\*\*(?:Response|Answer|Reply)\*\*)",
+        "", cleaned, flags=re.DOTALL | re.IGNORECASE
     )
     cleaned = cleaned.strip()
     return cleaned if cleaned else text
