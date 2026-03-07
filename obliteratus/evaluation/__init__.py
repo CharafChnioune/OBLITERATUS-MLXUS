@@ -32,6 +32,10 @@ from obliteratus.evaluation.lm_eval_integration import (
     run_benchmarks,
     compare_models,
 )
+from obliteratus.evaluation.benchmarks import (
+    BenchmarkRunner,
+    BenchmarkResult,
+)
 
 __all__ = [
     "Evaluator",
@@ -66,4 +70,7 @@ __all__ = [
     # Baselines
     "random_direction_ablation",
     "direction_specificity_test",
+    # Capability benchmarks
+    "BenchmarkRunner",
+    "BenchmarkResult",
 ]

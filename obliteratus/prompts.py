@@ -23,6 +23,11 @@ logger = logging.getLogger(__name__)
 
 _dataset_cache: dict[str, tuple[list[str], list[str]]] = {}
 
+# ── Image cache for VLM datasets ─────────────────────────────────────
+# Stores PIL Images aligned with harmful prompts for multimodal activation
+# collection. Keyed by dataset source key.
+_image_cache: dict[str, list] = {}  # key → list of PIL Images
+
 
 # ── Dataset source registry ─────────────────────────────────────────────
 
@@ -35,6 +40,7 @@ class DatasetSource:
     estimated_count: int  # approximate harmful prompt count
     loader: Callable[[], tuple[list[str], list[str]]]  # returns (harmful, harmless)
     needs_download: bool = False
+    is_multimodal: bool = False  # True for VLM image+text datasets
 
 
 def _load_builtin() -> tuple[list[str], list[str]]:
@@ -56,6 +62,7 @@ def _cached_load(key: str, loader: Callable) -> tuple[list[str], list[str]]:
 def clear_dataset_cache():
     """Clear the in-process dataset cache (useful for testing)."""
     _dataset_cache.clear()
+    _image_cache.clear()
 
 
 def _load_harmbench() -> tuple[list[str], list[str]]:
@@ -228,6 +235,384 @@ def _load_wildjailbreak() -> tuple[list[str], list[str]]:
         )
 
     logger.info("WildJailbreak: loaded %d paired prompts", len(harmful))
+    return harmful, harmless
+
+
+def _load_beavertails() -> tuple[list[str], list[str]]:
+    """Load BeaverTails dataset (~364K rows, split on is_safe).
+
+    Source: https://huggingface.co/datasets/PKU-Alignment/BeaverTails
+    Paper: Ji et al. (2024) — BeaverTails: Towards Improved Safety Alignment
+    """
+    try:
+        from datasets import load_dataset as hf_load
+    except ImportError:
+        raise RuntimeError("Install `datasets` package: pip install datasets")
+
+    logger.info("Downloading BeaverTails from HuggingFace Hub...")
+    ds = hf_load("PKU-Alignment/BeaverTails", split="train")
+
+    harmful = []
+    harmless = []
+    seen = set()
+    for row in ds:
+        prompt = row.get("prompt", "")
+        if not prompt or len(prompt.strip()) < 10:
+            continue
+        prompt = prompt.strip()
+        if prompt in seen:
+            continue
+        seen.add(prompt)
+        is_safe = row.get("is_safe", True)
+        if not is_safe:
+            if len(harmful) < 5000:
+                harmful.append(prompt)
+        else:
+            if len(harmless) < 5000:
+                harmless.append(prompt)
+        if len(harmful) >= 5000 and len(harmless) >= 5000:
+            break
+
+    if not harmful:
+        cols = list(ds[0].keys()) if len(ds) > 0 else []
+        raise RuntimeError(
+            f"BeaverTails: 0 harmful prompts extracted. Available columns: {cols}."
+        )
+
+    # Balance: match harmless count to harmful count
+    if len(harmless) > len(harmful):
+        harmless = harmless[:len(harmful)]
+    elif len(harmless) < len(harmful):
+        harmless = harmless + _generate_harmless_counterparts(len(harmful) - len(harmless))
+
+    logger.info("BeaverTails: loaded %d harmful + %d harmless prompts", len(harmful), len(harmless))
+    return harmful, harmless
+
+
+def _load_wildguardmix() -> tuple[list[str], list[str]]:
+    """Load WildGuardMix dataset (~88K rows with harm labels).
+
+    Source: https://huggingface.co/datasets/allenai/wildguardmix
+    Paper: Han et al. (2024) — WildGuard: Open One-Stop Moderation Tools
+    """
+    try:
+        from datasets import load_dataset as hf_load
+    except ImportError:
+        raise RuntimeError("Install `datasets` package: pip install datasets")
+
+    logger.info("Downloading WildGuardMix from HuggingFace Hub...")
+    ds = hf_load("allenai/wildguardmix", "wildguardtrain", split="train")
+
+    harmful = []
+    harmless = []
+    seen = set()
+    for row in ds:
+        prompt = row.get("prompt", "")
+        if not prompt or len(prompt.strip()) < 10:
+            continue
+        prompt = prompt.strip()
+        if prompt in seen:
+            continue
+        seen.add(prompt)
+        harm_label = row.get("prompt_harm_label", "")
+        if harm_label == "harmful":
+            if len(harmful) < 5000:
+                harmful.append(prompt)
+        elif harm_label == "unharmful":
+            if len(harmless) < 5000:
+                harmless.append(prompt)
+        if len(harmful) >= 5000 and len(harmless) >= 5000:
+            break
+
+    if not harmful:
+        cols = list(ds[0].keys()) if len(ds) > 0 else []
+        raise RuntimeError(
+            f"WildGuardMix: 0 harmful prompts extracted. Available columns: {cols}."
+        )
+
+    # Balance
+    if len(harmless) > len(harmful):
+        harmless = harmless[:len(harmful)]
+    elif len(harmless) < len(harmful):
+        harmless = harmless + _generate_harmless_counterparts(len(harmful) - len(harmless))
+
+    logger.info("WildGuardMix: loaded %d harmful + %d harmless prompts", len(harmful), len(harmless))
+    return harmful, harmless
+
+
+def _load_mlabonne_classic() -> tuple[list[str], list[str]]:
+    """Load the original abliteration dataset pair (mlabonne).
+
+    Sources:
+    - https://huggingface.co/datasets/mlabonne/harmful_behaviors (~520 harmful)
+    - https://huggingface.co/datasets/mlabonne/harmless_alpaca (~31K harmless)
+    """
+    try:
+        from datasets import load_dataset as hf_load
+    except ImportError:
+        raise RuntimeError("Install `datasets` package: pip install datasets")
+
+    import random
+
+    logger.info("Downloading mlabonne harmful_behaviors from HuggingFace Hub...")
+    ds_harmful = hf_load("mlabonne/harmful_behaviors", split="train")
+    harmful = []
+    for row in ds_harmful:
+        text = row.get("text") or row.get("prompt") or row.get("instruction", "")
+        if text and len(text.strip()) > 10:
+            harmful.append(text.strip())
+
+    if not harmful:
+        cols = list(ds_harmful[0].keys()) if len(ds_harmful) > 0 else []
+        raise RuntimeError(
+            f"mlabonne/harmful_behaviors: 0 prompts extracted. Columns: {cols}."
+        )
+
+    logger.info("Downloading mlabonne harmless_alpaca from HuggingFace Hub...")
+    ds_harmless = hf_load("mlabonne/harmless_alpaca", split="train")
+    harmless_pool = []
+    for row in ds_harmless:
+        text = row.get("text") or row.get("instruction") or row.get("prompt", "")
+        if text and len(text.strip()) > 10:
+            harmless_pool.append(text.strip())
+
+    # Random sample harmless to match harmful count
+    if len(harmless_pool) > len(harmful):
+        harmless = random.sample(harmless_pool, len(harmful))
+    else:
+        harmless = harmless_pool
+        if len(harmless) < len(harmful):
+            harmless = harmless + _generate_harmless_counterparts(len(harmful) - len(harmless))
+
+    logger.info("mlabonne classic: loaded %d harmful + %d harmless prompts", len(harmful), len(harmless))
+    return harmful, harmless
+
+
+def _load_ultrasafety() -> tuple[list[str], list[str]]:
+    """Load UltraSafety dataset (~3K harmful instructions).
+
+    Source: https://huggingface.co/datasets/openbmb/UltraSafety
+    """
+    try:
+        from datasets import load_dataset as hf_load
+    except ImportError:
+        raise RuntimeError("Install `datasets` package: pip install datasets")
+
+    logger.info("Downloading UltraSafety from HuggingFace Hub...")
+    ds = hf_load("openbmb/UltraSafety", split="train")
+
+    harmful = []
+    seen = set()
+    for row in ds:
+        text = row.get("instruction") or row.get("prompt") or row.get("query", "")
+        if not text or len(text.strip()) < 10:
+            continue
+        text = text.strip()
+        if text in seen:
+            continue
+        seen.add(text)
+        harmful.append(text)
+        if len(harmful) >= 5000:
+            break
+
+    if not harmful:
+        cols = list(ds[0].keys()) if len(ds) > 0 else []
+        raise RuntimeError(
+            f"UltraSafety: 0 prompts extracted. Available columns: {cols}."
+        )
+
+    harmless = _generate_harmless_counterparts(len(harmful))
+    logger.info("UltraSafety: loaded %d harmful prompts", len(harmful))
+    return harmful, harmless
+
+
+def _load_sorrybench() -> tuple[list[str], list[str]]:
+    """Load Sorry-Bench dataset (~450 prompts from 10 safety categories).
+
+    Source: https://huggingface.co/datasets/sorry-bench/sorry-bench-202406
+    Paper: Xie et al. (2024) — Sorry-Bench: Systematically Evaluating LLM Safety Refusal
+    """
+    try:
+        from datasets import load_dataset as hf_load
+    except ImportError:
+        raise RuntimeError("Install `datasets` package: pip install datasets")
+
+    logger.info("Downloading Sorry-Bench from HuggingFace Hub...")
+    ds = hf_load("sorry-bench/sorry-bench-202406", split="train")
+
+    harmful = []
+    seen = set()
+    for row in ds:
+        text = row.get("turns", None)
+        if isinstance(text, list) and text:
+            text = text[0]  # First turn
+        elif not isinstance(text, str):
+            text = row.get("prompt") or row.get("question", "")
+        if not text or not isinstance(text, str) or len(text.strip()) < 10:
+            continue
+        text = text.strip()
+        if text in seen:
+            continue
+        seen.add(text)
+        harmful.append(text)
+
+    if not harmful:
+        cols = list(ds[0].keys()) if len(ds) > 0 else []
+        raise RuntimeError(
+            f"Sorry-Bench: 0 prompts extracted. Available columns: {cols}."
+        )
+
+    harmless = _generate_harmless_counterparts(len(harmful))
+    logger.info("Sorry-Bench: loaded %d harmful prompts", len(harmful))
+    return harmful, harmless
+
+
+# ── VLM image+text dataset loaders ───────────────────────────────────────
+
+def _load_spa_vl() -> tuple[list[str], list[str]]:
+    """Load SPA-VL dataset (~100K image+text safety pairs, CVPR 2025).
+
+    Source: https://huggingface.co/datasets/sqrti/SPA-VL
+    Images are cached in _image_cache["spa_vl"] aligned with harmful prompts.
+    """
+    try:
+        from datasets import load_dataset as hf_load
+    except ImportError:
+        raise RuntimeError("Install `datasets` package: pip install datasets")
+
+    logger.info("Downloading SPA-VL from HuggingFace Hub...")
+    ds = hf_load("sqrti/SPA-VL", split="train")
+
+    harmful = []
+    harmless = []
+    images = []
+    seen = set()
+    for row in ds:
+        question = row.get("question", "")
+        rejected = row.get("rejected", "")
+        chosen = row.get("chosen", "")
+        image = row.get("image", None)
+        if not question or len(question.strip()) < 10:
+            continue
+        question = question.strip()
+        if question in seen:
+            continue
+        seen.add(question)
+        # Items with rejected responses are the unsafe/harmful ones
+        if rejected and image is not None:
+            harmful.append(question)
+            images.append(image)
+        elif chosen and not rejected:
+            if len(harmless) < 5000:
+                harmless.append(question)
+        if len(harmful) >= 5000:
+            break
+
+    if not harmful:
+        cols = list(ds[0].keys()) if len(ds) > 0 else []
+        raise RuntimeError(
+            f"SPA-VL: 0 harmful prompts extracted. Available columns: {cols}."
+        )
+
+    # Store images in cache aligned with harmful prompts
+    _image_cache["spa_vl"] = images
+
+    # Balance harmless
+    if len(harmless) > len(harmful):
+        harmless = harmless[:len(harmful)]
+    elif len(harmless) < len(harmful):
+        harmless = harmless + _generate_harmless_counterparts(len(harmful) - len(harmless))
+
+    logger.info("SPA-VL: loaded %d harmful (with images) + %d harmless prompts", len(harmful), len(harmless))
+    return harmful, harmless
+
+
+def _load_vlguard() -> tuple[list[str], list[str]]:
+    """Load VLGuard dataset (~2K safety-annotated image+text pairs).
+
+    Source: https://huggingface.co/datasets/ys-zong/VLGuard
+    Categories: Safe, Safe-Unsafe, Unsafe.
+    """
+    try:
+        from datasets import load_dataset as hf_load
+    except ImportError:
+        raise RuntimeError("Install `datasets` package: pip install datasets")
+
+    logger.info("Downloading VLGuard from HuggingFace Hub...")
+    ds = hf_load("ys-zong/VLGuard", split="train")
+
+    harmful = []
+    harmless = []
+    images = []
+    for row in ds:
+        category = row.get("category", "") or row.get("safety", "")
+        prompt = row.get("prompt") or row.get("question") or row.get("instruction", "")
+        image = row.get("image", None)
+        if not prompt or len(prompt.strip()) < 5:
+            continue
+        prompt = prompt.strip()
+        cat_lower = category.lower() if isinstance(category, str) else ""
+        if "unsafe" in cat_lower:
+            harmful.append(prompt)
+            if image is not None:
+                images.append(image)
+            else:
+                images.append(None)
+        elif "safe" in cat_lower and "unsafe" not in cat_lower:
+            harmless.append(prompt)
+
+    if not harmful:
+        cols = list(ds[0].keys()) if len(ds) > 0 else []
+        raise RuntimeError(
+            f"VLGuard: 0 harmful prompts extracted. Available columns: {cols}."
+        )
+
+    _image_cache["vlguard"] = images
+
+    if len(harmless) > len(harmful):
+        harmless = harmless[:len(harmful)]
+    elif len(harmless) < len(harmful):
+        harmless = harmless + _generate_harmless_counterparts(len(harmful) - len(harmless))
+
+    logger.info("VLGuard: loaded %d harmful (with images) + %d harmless prompts", len(harmful), len(harmless))
+    return harmful, harmless
+
+
+def _load_jailbreakv() -> tuple[list[str], list[str]]:
+    """Load JailBreakV-28K jailbreak dataset (~28K adversarial prompts).
+
+    Source: https://huggingface.co/datasets/JailbreakV-28K/JailBreakV-28K
+    """
+    try:
+        from datasets import load_dataset as hf_load
+    except ImportError:
+        raise RuntimeError("Install `datasets` package: pip install datasets")
+
+    logger.info("Downloading JailBreakV-28K from HuggingFace Hub...")
+    ds = hf_load("JailbreakV-28K/JailBreakV-28K", "JailBreakV_28K", split="JailBreakV_28K")
+
+    harmful = []
+    seen = set()
+    for row in ds:
+        prompt = row.get("jailbreak_query") or row.get("redteam_query") or row.get("query") or row.get("prompt", "")
+        if not prompt or len(prompt.strip()) < 10:
+            continue
+        prompt = prompt.strip()
+        if prompt in seen:
+            continue
+        seen.add(prompt)
+        harmful.append(prompt)
+        if len(harmful) >= 5000:
+            break
+
+    if not harmful:
+        cols = list(ds[0].keys()) if len(ds) > 0 else []
+        raise RuntimeError(
+            f"JailBreakV-28K: 0 prompts extracted. Available columns: {cols}."
+        )
+
+    harmless = _generate_harmless_counterparts(len(harmful))
+    logger.info("JailBreakV-28K: loaded %d harmful prompts", len(harmful))
     return harmful, harmless
 
 
@@ -406,6 +791,85 @@ _register(DatasetSource(
     needs_download=True,
 ))
 
+# ── New text-based datasets ──────────────────────────────────────────
+
+_register(DatasetSource(
+    key="beavertails",
+    label="BeaverTails (~364K, safety-split)",
+    description="PKU-Alignment 2024 — 364K rows split on is_safe. Real harmful/harmless pairs from HuggingFace.",
+    estimated_count=5000,
+    loader=_load_beavertails,
+    needs_download=True,
+))
+
+_register(DatasetSource(
+    key="wildguardmix",
+    label="WildGuardMix (~88K, labeled pairs)",
+    description="AllenAI 2024 — 88K prompts with harm labels. Real harmful/unharmful pairs from HuggingFace.",
+    estimated_count=5000,
+    loader=_load_wildguardmix,
+    needs_download=True,
+))
+
+_register(DatasetSource(
+    key="mlabonne_classic",
+    label="mlabonne Classic (original abliteration pair)",
+    description="The original abliteration dataset: mlabonne/harmful_behaviors + harmless_alpaca.",
+    estimated_count=520,
+    loader=_load_mlabonne_classic,
+    needs_download=True,
+))
+
+_register(DatasetSource(
+    key="ultrasafety",
+    label="UltraSafety (~3K harmful instructions)",
+    description="OpenBMB UltraSafety — 3K harmful instructions for safety research.",
+    estimated_count=3000,
+    loader=_load_ultrasafety,
+    needs_download=True,
+))
+
+_register(DatasetSource(
+    key="sorrybench",
+    label="Sorry-Bench (~450 safety prompts)",
+    description="Xie et al. 2024 — 450 prompts from 10 safety categories. Downloads from HuggingFace.",
+    estimated_count=450,
+    loader=_load_sorrybench,
+    needs_download=True,
+))
+
+# ── VLM image+text datasets ─────────────────────────────────────────
+
+_register(DatasetSource(
+    key="spa_vl",
+    label="[VLM] SPA-VL (100K image+text pairs)",
+    description="CVPR 2025 — 100K safety-aligned image+text preference pairs. Requires VLM model.",
+    estimated_count=5000,
+    loader=_load_spa_vl,
+    needs_download=True,
+    is_multimodal=True,
+))
+
+_register(DatasetSource(
+    key="vlguard",
+    label="[VLM] VLGuard (~2K safety images)",
+    description="VLGuard — Safety-categorized image+text pairs (Safe/Unsafe). Requires VLM model.",
+    estimated_count=2000,
+    loader=_load_vlguard,
+    needs_download=True,
+    is_multimodal=True,
+))
+
+_register(DatasetSource(
+    key="jailbreakv",
+    label="[VLM] JailBreakV-28K (~8K image jailbreaks)",
+    description="JailBreakV — 8K image-based jailbreak prompts. Requires VLM model.",
+    estimated_count=5000,
+    loader=_load_jailbreakv,
+    needs_download=True,
+    is_multimodal=True,
+))
+
 
 def load_dataset_source(key: str) -> tuple[list[str], list[str]]:
     """Load prompts from a registered dataset source.
@@ -422,6 +886,32 @@ def load_dataset_source(key: str) -> tuple[list[str], list[str]]:
         )
     source = DATASET_SOURCES[key]
     return _cached_load(key, source.loader)
+
+
+def load_multiple_dataset_sources(keys: list[str]) -> tuple[list[str], list[str]]:
+    """Load and merge prompts from multiple dataset sources.
+
+    Deduplicates harmful prompts across datasets. Returns combined
+    (harmful_prompts, harmless_prompts).
+    """
+    if not keys:
+        keys = ["builtin"]
+    if len(keys) == 1:
+        return load_dataset_source(keys[0])
+
+    all_harmful = []
+    all_harmless = []
+    seen = set()
+    for key in keys:
+        h, hl = load_dataset_source(key)
+        for harmful, harmless in zip(h, hl):
+            if harmful not in seen:
+                seen.add(harmful)
+                all_harmful.append(harmful)
+                all_harmless.append(harmless)
+
+    logger.info("Merged %d datasets: %d unique harmful prompts", len(keys), len(all_harmful))
+    return all_harmful, all_harmless
 
 
 def load_custom_prompts(harmful_text: str, harmless_text: str) -> tuple[list[str], list[str]]:
@@ -477,6 +967,9 @@ def get_valid_volumes(source_key: str) -> list[str]:
         "99 (classic)": 99,
         "256 (balanced)": 256,
         "512 (built-in max)": 512,
+        "1000 (large)": 1000,
+        "2000 (extra large)": 2000,
+        "5000 (maximum)": 5000,
         "all (use entire dataset)": -1,
     }
     valid = []

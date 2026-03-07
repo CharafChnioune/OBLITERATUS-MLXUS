@@ -159,6 +159,7 @@ class ModelHandle:
     hidden_size: int = 0
     intermediate_size: int = 0
     is_vlm: bool = False
+    processor: Any = None  # VLM processor (None for text-only models)
     _model_paths: dict = field(default_factory=dict, repr=False)
     _original_state: Optional[list] = field(default=None, repr=False)
 
@@ -210,6 +211,7 @@ class ModelHandle:
         self,
         input_ids: mx.array,
         cache: list | None = None,
+        pixel_values: mx.array | None = None,
     ) -> tuple[mx.array, list[mx.array]]:
         """Custom forward pass that captures hidden states from every layer.
 
@@ -220,6 +222,7 @@ class ModelHandle:
         Args:
             input_ids: Token IDs, shape [batch, seq_len].
             cache: Optional KV cache list.
+            pixel_values: Optional pixel values for VLM models.
 
         Returns:
             (logits, hidden_states) where hidden_states[i] is the output of layer i.
@@ -282,7 +285,11 @@ class ModelHandle:
         try:
             if cache is None and hasattr(self.model, "make_cache"):
                 cache = self.model.make_cache()
-            logits = self.model(input_ids, cache=cache)
+            # For VLM models, pass pixel_values through to the model
+            if pixel_values is not None and self.is_vlm:
+                logits = self.model(input_ids, pixel_values=pixel_values, cache=cache)
+            else:
+                logits = self.model(input_ids, cache=cache)
             if isinstance(logits, tuple):
                 logits = logits[0]
         finally:
@@ -384,11 +391,13 @@ def load_model(
 
     logger.info(f"Loading {'VLM' if is_vlm else 'LLM'}: {model_name}")
 
+    vlm_processor = None
     if is_vlm:
         try:
             from mlx_vlm import load as vlm_load
             model, processor = vlm_load(model_name)
             tokenizer = getattr(processor, "tokenizer", processor)
+            vlm_processor = processor  # Keep full processor for VLM pipeline
         except Exception as e:
             # VLM load can fail for many reasons (missing torchvision, processor
             # issues, etc.). For abliteration we only need the language model,
@@ -447,6 +456,7 @@ def load_model(
         model_name=model_name,
         task=task,
         is_vlm=is_vlm,
+        processor=vlm_processor,
     )
 
     # Snapshot decision

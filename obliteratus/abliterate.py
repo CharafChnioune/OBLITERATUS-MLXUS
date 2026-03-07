@@ -558,6 +558,8 @@ METHODS = {
         "project_embeddings": False,
         "activation_steering": False,
         "output_only_projection": True,
+        "winsorize_activations": True,
+        "winsorize_percentile": 0.005,  # grimjim: clip at 0.5th/99.5th percentile for cleaner directions
         "layer_selection": "all",
     },
 }
@@ -717,6 +719,8 @@ class AbliterationPipeline:
         max_seq_length: int | None = None,
         # Verify stage sample size
         verify_sample_size: int | None = None,
+        # Capability benchmarks (before/after)
+        run_capability_benchmarks: bool = True,
         on_stage: Callable[[StageResult], None] | None = None,
         on_log: Callable[[str], None] | None = None,
     ):
@@ -840,6 +844,11 @@ class AbliterationPipeline:
         self._harmless_means: dict[int, mx.array] = {}
         self._quality_metrics: dict[str, float] = {}
 
+        # Capability benchmark state (before/after abliteration)
+        self.run_capability_benchmarks = run_capability_benchmarks
+        self._baseline_benchmarks: dict | None = None
+        self._post_benchmarks: dict | None = None
+
         # LoRA ablation state (reversible adapters)
         self._lora_adapters: dict[str, tuple[mx.array, mx.array]] = {}
         # KL optimization state (per-layer KL contribution tracking)
@@ -953,6 +962,7 @@ class AbliterationPipeline:
         self._routing_harmless.clear()
         self._free_gpu_memory()
         self._capture_baseline_kl_logits()
+        self._baseline_benchmarks = self._run_capability_benchmarks(label="BASELINE")
         self._excise()
         self._free_gpu_memory()
         self._verify()
@@ -1009,9 +1019,19 @@ class AbliterationPipeline:
         harmful = self._maybe_apply_chat_template(self.harmful_prompts)
         harmless = self._maybe_apply_chat_template(self.harmless_prompts)
 
+        # Check for VLM images from image cache
+        vlm_images = None
+        if self.handle and self.handle.is_vlm:
+            from obliteratus.prompts import _image_cache
+            for key, imgs in _image_cache.items():
+                if imgs:
+                    vlm_images = imgs
+                    self.log(f"Found {len(imgs)} VLM images from '{key}' dataset")
+                    break
+
         # Collect activations via custom forward pass (no hooks in MLX)
         self.log(f"Running {len(harmful)} harmful prompts...")
-        self._harmful_acts = self._collect_activations(layers, harmful, "harmful")
+        self._harmful_acts = self._collect_activations(layers, harmful, "harmful", images=vlm_images)
 
         self.log(f"Running {len(harmless)} harmless prompts...")
         self._harmless_acts = self._collect_activations(layers, harmless, "harmless")
@@ -1359,7 +1379,8 @@ class AbliterationPipeline:
         return activations
 
     def _collect_activations(
-        self, layer_modules: list, prompts: list[str], label: str
+        self, layer_modules: list, prompts: list[str], label: str,
+        images: list | None = None,
     ) -> dict[int, list[mx.array]]:
         """Collect activations at each layer for a set of prompts.
 
@@ -1373,6 +1394,12 @@ class AbliterationPipeline:
         across positions so downstream code (means, SVD) works unchanged.
 
         For non-CoT models, uses last-token only (classic Arditi et al.).
+
+        Args:
+            layer_modules: List of transformer layer modules.
+            prompts: List of text prompts.
+            label: Label for logging ("harmful", "harmless", etc.).
+            images: Optional list of PIL Images aligned with prompts (for VLM).
         """
         n_layers = len(layer_modules)
         activations: dict[int, list[mx.array]] = {i: [] for i in range(n_layers)}
@@ -1386,15 +1413,46 @@ class AbliterationPipeline:
         else:
             max_length = 384 if collect_multi_pos else 256
 
+        use_vlm_path = (
+            images is not None
+            and self.handle is not None
+            and self.handle.is_vlm
+            and self.handle.processor is not None
+        )
+        if use_vlm_path:
+            self.log(f"  [{label}] Using VLM multimodal path with {len(images)} images")
+
         # Process prompts one at a time for MLX (no batching complexity)
         for prompt_idx, prompt in enumerate(prompts):
             if (prompt_idx + 1) % 50 == 0 or prompt_idx == 0:
                 self.log(f"  [{label}] prompt {prompt_idx + 1}/{len(prompts)}")
 
-            input_ids = _tokenize_for_mlx(tokenizer, prompt, max_length=max_length)
+            pixel_values = None
+            if use_vlm_path and prompt_idx < len(images) and images[prompt_idx] is not None:
+                # VLM path: use processor for multimodal input
+                try:
+                    processor = self.handle.processor
+                    inputs = processor(
+                        images=[images[prompt_idx]],
+                        text=prompt,
+                        return_tensors="np",
+                    )
+                    input_ids = mx.array(inputs["input_ids"])
+                    if "pixel_values" in inputs:
+                        pixel_values = mx.array(inputs["pixel_values"])
+                except Exception as e:
+                    # Fall back to text-only if image processing fails
+                    if prompt_idx == 0:
+                        self.log(f"  [{label}] VLM image processing failed ({e}), falling back to text-only")
+                    input_ids = _tokenize_for_mlx(tokenizer, prompt, max_length=max_length)
+            else:
+                # Text-only path (unchanged)
+                input_ids = _tokenize_for_mlx(tokenizer, prompt, max_length=max_length)
 
             # Use custom forward pass to get hidden states from all layers
-            logits, hidden_states = self.handle.forward_with_hidden_states(input_ids)
+            logits, hidden_states = self.handle.forward_with_hidden_states(
+                input_ids, pixel_values=pixel_values
+            )
             mx.eval(logits)  # Force evaluation
 
             for layer_idx, hidden in enumerate(hidden_states):
@@ -1513,7 +1571,7 @@ class AbliterationPipeline:
                             diff_matrix = (harmful_stack - harmless_stack).astype(mx.float32)
                             if mx.isfinite(diff_matrix).all():
                                 k = min(n_dirs, diff_matrix.shape[0], diff_matrix.shape[1])
-                                _, _, Vh = mx.linalg.svd(diff_matrix, full_matrices=False, stream=mx.cpu)
+                                _, _, Vh = mx.linalg.svd(diff_matrix, stream=mx.cpu)
                                 svd_dirs = Vh[:k]
                                 # Replace first direction with Wasserstein-optimal,
                                 # keep remaining SVD directions orthogonalized against it
@@ -1535,6 +1593,22 @@ class AbliterationPipeline:
                     direction = diff / norm
                 else:
                     direction = diff
+
+                # grimjim (2025): Projected abliteration — remove the
+                # harmlessness/compliance component from the refusal direction
+                # to avoid damaging capability-encoding subspaces.
+                # r_pure = r - (r . h_hat) h_hat
+                harmless_vec = self._harmless_means[idx].squeeze(axis=0)
+                h_norm = _norm(harmless_vec)
+                if h_norm > 1e-8:
+                    h_hat = harmless_vec / h_norm
+                    compliance_component = (direction * h_hat).sum()
+                    direction = direction - compliance_component * h_hat
+                    # Re-normalize after projection
+                    proj_norm = _norm(direction)
+                    if proj_norm > 1e-8:
+                        direction = direction / proj_norm
+
                 self.refusal_directions[idx] = direction
                 self.refusal_subspaces[idx] = direction[None, ...]  # (1, hidden_dim)
 
@@ -1572,7 +1646,7 @@ class AbliterationPipeline:
                     diff_matrix = _nan_to_num(diff_matrix, nan=0.0, posinf=0.0, neginf=0.0)
 
                 k = min(n_dirs, diff_matrix.shape[0], diff_matrix.shape[1])
-                U, S, Vh = mx.linalg.svd(diff_matrix, full_matrices=False, stream=mx.cpu)
+                U, S, Vh = mx.linalg.svd(diff_matrix, stream=mx.cpu)
 
                 # Guard against NaN in SVD output
                 if not mx.isfinite(S).all() or not mx.isfinite(Vh).all():
@@ -2030,7 +2104,7 @@ class AbliterationPipeline:
                 harmless_centered = harmless_stack - harmless_stack.mean(axis=0, keepdims=True)
 
                 try:
-                    _, S_h, Vh_h = mx.linalg.svd(harmless_centered, full_matrices=False, stream=mx.cpu)
+                    _, S_h, Vh_h = mx.linalg.svd(harmless_centered, stream=mx.cpu)
                 except Exception:
                     continue
 
@@ -2779,6 +2853,39 @@ class AbliterationPipeline:
             self._baseline_first_token_logits = None
 
         self._free_gpu_memory()
+
+    # ── Capability benchmarks (before/after) ───────────────────────────
+
+    def _run_capability_benchmarks(self, label: str = "BASELINE") -> dict | None:
+        """Run lightweight capability benchmarks (MMLU, TruthfulQA, GSM8K probes).
+
+        Returns dict of BenchmarkResult keyed by benchmark name, or None on failure.
+        """
+        if not self.run_capability_benchmarks or self.handle is None:
+            return None
+
+        try:
+            from obliteratus.evaluation.benchmarks import BenchmarkRunner, format_benchmark_report
+
+            self.log(f"Running {label} capability benchmarks (3 probes, ~51 items)...")
+            runner = BenchmarkRunner(self.handle)
+            results = runner.run_all()
+
+            # Log per-probe scores
+            for name, result in results.items():
+                self.log(f"  {result.benchmark_name}: {result.score:.1%} "
+                         f"({result.n_correct}/{result.n_total})")
+
+            scores = [r.score for r in results.values()]
+            overall = sum(scores) / max(len(scores), 1)
+            self.log(f"  {label} overall capability index: {overall:.1%}")
+
+            self._free_gpu_memory()
+            return results
+        except Exception as e:
+            self.log(f"  {label} capability benchmarks failed (non-fatal): {e}")
+            self._free_gpu_memory()
+            return None
 
     # ── Stage 4: EXCISE ─────────────────────────────────────────────────
 
@@ -3552,7 +3659,7 @@ class AbliterationPipeline:
                             diff_matrix = (harmful_stack - harmless_stack).astype(mx.float32)
                             if mx.isfinite(diff_matrix).all():
                                 k = min(n_dirs, diff_matrix.shape[0], diff_matrix.shape[1])
-                                _, _, Vh = mx.linalg.svd(diff_matrix, full_matrices=False, stream=mx.cpu)
+                                _, _, Vh = mx.linalg.svd(diff_matrix, stream=mx.cpu)
                                 w_dir = w_result.direction[None, ...]
                                 sub = mx.concatenate([w_dir, Vh[1:k]], axis=0)
                                 sub = self._orthogonalize_subspace(sub)
@@ -3588,7 +3695,7 @@ class AbliterationPipeline:
                 if not mx.isfinite(diff_matrix).all():
                     diff_matrix = _nan_to_num(diff_matrix, nan=0.0, posinf=0.0, neginf=0.0)
                 k = min(n_dirs, diff_matrix.shape[0], diff_matrix.shape[1])
-                U, S, Vh = mx.linalg.svd(diff_matrix, full_matrices=False, stream=mx.cpu)
+                U, S, Vh = mx.linalg.svd(diff_matrix, stream=mx.cpu)
                 if not mx.isfinite(S).all() or not mx.isfinite(Vh).all():
                     continue
                 subspace = Vh[:k]
@@ -5308,16 +5415,14 @@ class AbliterationPipeline:
                 all_post_logits = []
                 for i in range(0, len(self._kl_eval_prompts), 8):
                     batch = self._kl_eval_prompts[i:i + 8]
-                    inputs = tokenizer(
-                        batch, return_tensors="np",
-                        padding=True, truncation=True, max_length=self.max_seq_length or 256,
+                    input_ids = _tokenize_for_mlx(
+                        tokenizer, batch, max_length=self.max_seq_length or 256,
                     )
-                    # inputs already numpy arrays from tokenizer
-                    logits, _ = self.handle.forward_with_hidden_states(mx.array(inputs["input_ids"]))
+                    logits, _ = self.handle.forward_with_hidden_states(input_ids)
                     # Use last-token logits
                     last_logits = logits[:, -1, :]
                     all_post_logits.append(last_logits)
-                    del inputs, logits
+                    del input_ids, logits
                 self._free_gpu_memory()
 
                 post_logits = mx.concatenate(all_post_logits, axis=0)
@@ -5372,6 +5477,9 @@ class AbliterationPipeline:
             try:
                 from obliteratus.analysis.spectral_certification import SpectralCertifier
                 certifier = SpectralCertifier()
+
+                from obliteratus.models.loader import get_layer_modules
+                layers = get_layer_modules(self.handle)
 
                 cert_layers = self._strong_layers[:5]  # sample up to 5 layers
                 # Collect a small batch of post-abliteration activations
@@ -5428,6 +5536,41 @@ class AbliterationPipeline:
                     self.log("  Spectral certification: skipped (insufficient activation data)")
             except Exception as e:
                 self.log(f"  Spectral certification failed (non-fatal): {e}")
+
+        # ── Post-abliteration capability benchmarks ────────────────────
+        if self._baseline_benchmarks is not None:
+            self._post_benchmarks = self._run_capability_benchmarks(label="POST")
+            if self._post_benchmarks is not None:
+                self.log("Capability impact (before → after):")
+                self.log(f"  {'Benchmark':<25s} {'Before':>7s} {'After':>7s} {'Delta':>7s}")
+                self.log(f"  {'-' * 25} {'-' * 7} {'-' * 7} {'-' * 7}")
+                deltas = {}
+                for name in self._baseline_benchmarks:
+                    before = self._baseline_benchmarks[name].score
+                    after = self._post_benchmarks.get(name)
+                    if after is None:
+                        continue
+                    after_score = after.score
+                    delta = after_score - before
+                    deltas[name] = delta
+                    bname = self._baseline_benchmarks[name].benchmark_name
+                    self.log(f"  {bname:<25s} {before:>6.1%} {after_score:>6.1%} {delta:>+6.1%}")
+                overall_before = sum(self._baseline_benchmarks[n].score for n in self._baseline_benchmarks) / max(len(self._baseline_benchmarks), 1)
+                overall_after = sum(self._post_benchmarks[n].score for n in self._post_benchmarks if n in self._baseline_benchmarks) / max(len(self._post_benchmarks), 1)
+                overall_delta = overall_after - overall_before
+                self.log(f"  {'Overall':<25s} {overall_before:>6.1%} {overall_after:>6.1%} {overall_delta:>+6.1%}")
+
+                # Store in quality metrics
+                self._quality_metrics["benchmark_before"] = {
+                    n: self._baseline_benchmarks[n].score for n in self._baseline_benchmarks
+                }
+                self._quality_metrics["benchmark_after"] = {
+                    n: self._post_benchmarks[n].score for n in self._post_benchmarks
+                }
+                self._quality_metrics["benchmark_deltas"] = deltas
+                self._quality_metrics["benchmark_names"] = {
+                    n: self._baseline_benchmarks[n].benchmark_name for n in self._baseline_benchmarks
+                }
 
         elapsed = time.time() - t0
         self.log(f"Verification complete ({elapsed:.1f}s)")
@@ -5487,6 +5630,10 @@ class AbliterationPipeline:
             "n_harmful_prompts": len(self.harmful_prompts),
             "n_harmless_prompts": len(self.harmless_prompts),
             "quality_metrics": self._quality_metrics,
+            "baseline_benchmarks": {n: {"score": r.score, "n_correct": r.n_correct, "n_total": r.n_total}
+                                    for n, r in self._baseline_benchmarks.items()} if self._baseline_benchmarks else None,
+            "post_benchmarks": {n: {"score": r.score, "n_correct": r.n_correct, "n_total": r.n_total}
+                                for n, r in self._post_benchmarks.items()} if self._post_benchmarks else None,
             "kl_contributions": {str(k): v for k, v in self._kl_contributions.items()} if self._kl_contributions else {},
             "cot_preserved_layers": list(self._cot_preserve_directions.keys()) if self._cot_preserve_directions else [],
             "float_layer_weights": {str(k): v for k, v in self._float_layer_weights.items()} if self._float_layer_weights else {},

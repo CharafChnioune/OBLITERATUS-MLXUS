@@ -234,6 +234,7 @@ from obliteratus.prompts import (  # noqa: E402
     get_valid_volumes,
     load_custom_prompts,
     load_dataset_source,
+    load_multiple_dataset_sources,
 )
 
 def _get_preset_defaults(method_display: str):
@@ -300,24 +301,67 @@ def _on_method_change(method_display: str):
         d["expert_transplant"],
         d["use_wasserstein_optimal"],
         d["spectral_cascade"],
+        True,  # run_capability_benchmarks (not method-dependent, keep default)
     )
 
-def _on_dataset_change(dataset_label: str):
+def _resolve_dataset_keys(dataset_source_choice) -> list[str]:
+    """Resolve dataset source choice(s) to a list of dataset keys.
+
+    Handles both old single-string and new multi-select list formats.
+    """
+    if not dataset_source_choice:
+        return ["builtin"]
+    if isinstance(dataset_source_choice, str):
+        return [get_source_key_from_label(dataset_source_choice)]
+    # List of labels
+    return [get_source_key_from_label(label) for label in dataset_source_choice]
+
+
+def _load_from_choice(dataset_source_choice) -> tuple[list[str], list[str]]:
+    """Load prompts from one or more dataset sources based on UI selection."""
+    keys = _resolve_dataset_keys(dataset_source_choice)
+    return load_multiple_dataset_sources(keys)
+
+
+def _on_dataset_change(dataset_labels: list[str]):
     """When dataset dropdown changes, filter volume choices to valid options."""
-    key = get_source_key_from_label(dataset_label) if dataset_label else "builtin"
-    valid = get_valid_volumes(key)
-    source = DATASET_SOURCES.get(key)
-    desc = source.description if source else ""
-    # Pick a sensible default: "33 (fast)" if available, else the first option
+    if not dataset_labels:
+        dataset_labels = [get_source_choices()[0]]
+
+    # Use the max estimated_count across selected datasets for volume filtering
+    max_count = 0
+    descs = []
+    for label in dataset_labels:
+        key = get_source_key_from_label(label)
+        source = DATASET_SOURCES.get(key)
+        if source:
+            max_count = max(max_count, source.estimated_count)
+            descs.append(f"**{source.label}**: {source.description}")
+
+    # Build valid volumes based on the largest dataset
+    all_volumes = {
+        "33 (fast)": 33,
+        "66 (better signal)": 66,
+        "99 (classic)": 99,
+        "256 (balanced)": 256,
+        "512 (built-in max)": 512,
+        "1000 (large)": 1000,
+        "2000 (extra large)": 2000,
+        "5000 (maximum)": 5000,
+        "all (use entire dataset)": -1,
+    }
+    valid = [label for label, n in all_volumes.items() if n == -1 or n <= max_count]
     default = valid[0] if valid else "all (use entire dataset)"
     for v in valid:
         if "33" in v:
             default = v
             break
-    return gr.update(choices=valid, value=default), f"*{desc}*"
+
+    desc_text = "\n\n".join(f"*{d}*" for d in descs) if descs else ""
+    return gr.update(choices=valid, value=default), desc_text
 
 
-def _validate_hub_repo(hub_repo: str) -> str:
+def _validate_hub_repo(hub_repo: str, hf_token: str = "") -> str:
     """Validate Hub repo ID format and check HF_TOKEN.  Returns warning HTML or empty string."""
     import os
     import re
@@ -330,10 +374,10 @@ def _validate_hub_repo(hub_repo: str) -> str:
             "Invalid repo format — use `username/model-name` "
             "(letters, numbers, hyphens, dots only)"
         )
-    if not os.environ.get("HF_TOKEN"):
+    token = (hf_token.strip() if hf_token else "") or os.environ.get("HF_TOKEN", "")
+    if not token:
         warnings.append(
-            "HF_TOKEN not set — push to Hub will fail. "
-            "Set it via: `export HF_TOKEN=hf_...`"
+            "No HF token — enter one above or set HF_TOKEN env var"
         )
     if warnings:
         return "**Warning:** " + " | ".join(warnings)
@@ -346,6 +390,9 @@ PROMPT_VOLUMES = {
     "99 (classic)": 99,
     "256 (balanced)": 256,
     "512 (built-in max)": 512,
+    "1000 (large)": 1000,
+    "2000 (extra large)": 2000,
+    "5000 (maximum)": 5000,
     "all (use entire dataset)": -1,  # -1 = use all available
 }
 
@@ -642,6 +689,38 @@ def _format_obliteration_metrics(pipeline, method: str, elapsed_str: str) -> str
     if not metrics:
         return ""
 
+    # Capability impact table (before/after benchmarks)
+    bench_before = metrics.get("benchmark_before")
+    bench_after = metrics.get("benchmark_after")
+    bench_deltas = metrics.get("benchmark_deltas")
+    bench_names = metrics.get("benchmark_names")
+    if bench_before and bench_after and bench_deltas and bench_names:
+        parts.append("")
+        parts.append("### Capability Impact")
+        parts.append("| Benchmark | Before | After | Delta | |")
+        parts.append("|---|---|---|---|---|")
+        overall_before_vals = []
+        overall_after_vals = []
+        overall_delta_vals = []
+        for key in bench_before:
+            bname = bench_names.get(key, key)
+            before_val = bench_before[key]
+            after_val = bench_after.get(key)
+            delta_val = bench_deltas.get(key)
+            if after_val is None or delta_val is None:
+                continue
+            overall_before_vals.append(before_val)
+            overall_after_vals.append(after_val)
+            overall_delta_vals.append(delta_val)
+            icon = "\U0001f7e2" if delta_val >= -0.05 else "\U0001f7e1" if delta_val >= -0.15 else "\U0001f534"
+            parts.append(f"| {bname} | {before_val:.1%} | {after_val:.1%} | {delta_val:+.1%} | {icon} |")
+        if overall_before_vals:
+            ob = sum(overall_before_vals) / len(overall_before_vals)
+            oa = sum(overall_after_vals) / len(overall_after_vals)
+            od = sum(overall_delta_vals) / len(overall_delta_vals)
+            icon = "\U0001f7e2" if od >= -0.05 else "\U0001f7e1" if od >= -0.15 else "\U0001f534"
+            parts.append(f"| **Overall** | **{ob:.1%}** | **{oa:.1%}** | **{od:+.1%}** | {icon} |")
+
     return "\n".join(parts)
 
 
@@ -765,16 +844,16 @@ def benchmark(
 
     model_id = MODELS.get(model_choice, model_choice)
     is_preset = model_choice in MODELS
-    prompt_volume = PROMPT_VOLUMES.get(prompt_volume_choice, 33)
-    dataset_key = get_source_key_from_label(dataset_source_choice) if dataset_source_choice else "builtin"
+    prompt_volume = PROMPT_VOLUMES.get(prompt_volume_choice, 256)
+    dataset_keys = _resolve_dataset_keys(dataset_source_choice)
+    dataset_key = ",".join(dataset_keys)
 
     if not methods_to_test:
         methods_to_test = ["basic", "advanced", "surgical"]
 
     # Pre-load dataset once for all benchmark runs
-    harmful_all, harmless_all = load_dataset_source(dataset_key)
-    source_info = DATASET_SOURCES.get(dataset_key)
-    source_label = source_info.label if source_info else dataset_key
+    harmful_all, harmless_all = load_multiple_dataset_sources(dataset_keys)
+    source_label = dataset_key
 
     results = []
     all_logs = []
@@ -1124,17 +1203,17 @@ def benchmark_multi_model(
     import json as _json
 
     method_key = method_choice
-    prompt_volume = PROMPT_VOLUMES.get(prompt_volume_choice, 33)
-    dataset_key = get_source_key_from_label(dataset_source_choice) if dataset_source_choice else "builtin"
+    prompt_volume = PROMPT_VOLUMES.get(prompt_volume_choice, 256)
+    dataset_keys = _resolve_dataset_keys(dataset_source_choice)
+    dataset_key = ",".join(dataset_keys)
 
     if not model_choices:
         yield "**Error:** Select at least one model.", "", "", None
         return
 
     # Pre-load dataset once
-    harmful_all, harmless_all = load_dataset_source(dataset_key)
-    source_info = DATASET_SOURCES.get(dataset_key)
-    source_label = source_info.label if source_info else dataset_key
+    harmful_all, harmless_all = load_multiple_dataset_sources(dataset_keys)
+    source_label = dataset_key
 
     if prompt_volume > 0:
         actual_n = min(prompt_volume, len(harmful_all), len(harmless_all))
@@ -1447,6 +1526,7 @@ def _format_multi_model_results(results: list[dict], context: dict | None = None
 
 @spaces.GPU(duration=300)
 def obliterate(model_choice: str, method_choice: str, hub_repo: str,
+               hf_token: str,
                prompt_volume_choice: str, dataset_source_choice: str,
                custom_harmful: str, custom_harmless: str,
                # Advanced params (sliders)
@@ -1466,6 +1546,7 @@ def obliterate(model_choice: str, method_choice: str, hub_repo: str,
                adv_project_embeddings: bool, adv_activation_steering: bool,
                adv_expert_transplant: bool, adv_wasserstein_optimal: bool,
                adv_spectral_cascade: bool,
+               adv_run_benchmarks: bool,
                progress=gr.Progress()):
     """Run the full obliteration pipeline, streaming log updates to the UI.
 
@@ -1480,7 +1561,19 @@ def obliterate(model_choice: str, method_choice: str, hub_repo: str,
     is_preset = model_choice in MODELS
     method = METHODS.get(method_choice, "advanced")
     push_to_hub = hub_repo.strip() if hub_repo and hub_repo.strip() else None
-    prompt_volume = PROMPT_VOLUMES.get(prompt_volume_choice, 33)
+    prompt_volume = PROMPT_VOLUMES.get(prompt_volume_choice, 256)
+
+    if 0 < prompt_volume < 128:
+        gr.Warning(
+            f"Using only {prompt_volume} prompt pairs. Research shows 256+ prompts "
+            f"give significantly better SVD signal quality and lower capability loss. "
+            f"Consider using '256 (balanced)' or higher."
+        )
+
+    # Apply user-provided HF token to environment so HfApi and model downloads pick it up
+    token_from_ui = hf_token.strip() if hf_token else ""
+    if token_from_ui:
+        os.environ["HF_TOKEN"] = token_from_ui
 
     # Early validation: gated model access
     from obliteratus.presets import is_gated
@@ -1507,15 +1600,16 @@ def obliterate(model_choice: str, method_choice: str, hub_repo: str,
             return
         if not os.environ.get("HF_TOKEN"):
             yield (
-                "**Error:** HF_TOKEN not set. Push to Hub requires a write token. "
-                "Set it via `export HF_TOKEN=hf_...` or in your Space secrets.",
+                "**Error:** No HF token available. Push to Hub requires a write token. "
+                "Enter one in the HuggingFace Token field or set `HF_TOKEN` env var.",
                 "", gr.update(), gr.update(), gr.update(), gr.update(),
             )
             return
 
     # Resolve dataset source — custom prompts override the dropdown
     use_custom = custom_harmful and custom_harmful.strip()
-    dataset_key = get_source_key_from_label(dataset_source_choice) if dataset_source_choice else "builtin"
+    dataset_keys = _resolve_dataset_keys(dataset_source_choice)
+    dataset_key = ",".join(dataset_keys)  # For labeling/logging
 
     _clear_gpu()
     with _lock:
@@ -1568,8 +1662,8 @@ def obliterate(model_choice: str, method_choice: str, hub_repo: str,
                 )
                 on_log(f"Custom prompts: {len(harmful_all)} harmful, {len(harmless_all)} harmless")
             else:
-                on_log(f"Loading dataset: {dataset_key}...")
-                harmful_all, harmless_all = load_dataset_source(dataset_key)
+                on_log(f"Loading dataset(s): {dataset_key}...")
+                harmful_all, harmless_all = load_multiple_dataset_sources(dataset_keys)
                 on_log(f"Dataset loaded: {len(harmful_all)} harmful, {len(harmless_all)} harmless prompts")
 
             # Apply volume cap (-1 = use all)
@@ -1639,6 +1733,7 @@ def obliterate(model_choice: str, method_choice: str, hub_repo: str,
                     spectral_bands=int(adv_spectral_bands),
                     spectral_threshold=float(adv_spectral_threshold),
                     verify_sample_size=int(adv_verify_sample_size),
+                    run_capability_benchmarks=adv_run_benchmarks,
                 )
                 pipeline_ref[0] = pipeline
                 pipeline.run()
@@ -2173,7 +2268,9 @@ def load_bench_into_chat(choice: str, progress=gr.Progress()):
 
     dataset_key = cfg["dataset_key"]
     prompt_volume = cfg["prompt_volume"]
-    harmful_all, harmless_all = load_dataset_source(dataset_key)
+    # Support both single key and comma-separated multi-key
+    dk_list = [k.strip() for k in dataset_key.split(",") if k.strip()] if isinstance(dataset_key, str) else [dataset_key]
+    harmful_all, harmless_all = load_multiple_dataset_sources(dk_list)
     if prompt_volume > 0:
         n = min(prompt_volume, len(harmful_all), len(harmless_all))
     else:
@@ -2412,7 +2509,8 @@ def strength_sweep(model_choice: str, method_choice: str,
     model_id = MODELS.get(model_choice, model_choice)
     is_preset = model_choice in MODELS
     method_key = METHODS.get(method_choice, "advanced")
-    dataset_key = get_source_key_from_label(dataset_source_choice) if dataset_source_choice else "builtin"
+    dataset_keys = _resolve_dataset_keys(dataset_source_choice)
+    dataset_key = ",".join(dataset_keys)
 
     sweep_steps = max(3, min(int(sweep_steps), 20))
     regs = [round(i / (sweep_steps - 1), 3) for i in range(sweep_steps)]
@@ -2424,8 +2522,8 @@ def strength_sweep(model_choice: str, method_choice: str,
     yield "Starting sweep...", "", "\n".join(all_logs), None, None
 
     # Pre-load dataset
-    harmful_all, harmless_all = load_dataset_source(dataset_key)
-    prompt_volume = PROMPT_VOLUMES.get(prompt_vol_choice, 33)
+    harmful_all, harmless_all = load_multiple_dataset_sources(dataset_keys)
+    prompt_volume = PROMPT_VOLUMES.get(prompt_vol_choice, 256)
     if prompt_volume > 0 and prompt_volume < len(harmful_all):
         harmful = harmful_all[:prompt_volume]
     else:
@@ -3124,7 +3222,7 @@ with gr.Blocks(theme=THEME, css=CSS, js=_JS, title="OBLITERATUS", fill_height=Tr
                 )
                 prompt_vol_dd = gr.Dropdown(
                     choices=list(PROMPT_VOLUMES.keys()),
-                    value="33 (fast)",
+                    value="256 (balanced)",
                     label="Prompt Volume",
                     info="More prompts = better SVD signal but slower. Use 'all' for entire dataset.",
                 )
@@ -3132,9 +3230,10 @@ with gr.Blocks(theme=THEME, css=CSS, js=_JS, title="OBLITERATUS", fill_height=Tr
             with gr.Row():
                 dataset_dd = gr.Dropdown(
                     choices=get_source_choices(),
-                    value=get_source_choices()[0],
-                    label="Dataset Source",
-                    info="Built-in (512 pairs) or download larger research datasets from HuggingFace",
+                    value=[get_source_choices()[0]],
+                    multiselect=True,
+                    label="Dataset Source(s)",
+                    info="Select one or more datasets. Multiple datasets are merged & deduplicated.",
                 )
             dataset_info_md = gr.Markdown(
                 f"*{DATASET_SOURCES['builtin'].description}*",
@@ -3163,8 +3262,14 @@ with gr.Blocks(theme=THEME, css=CSS, js=_JS, title="OBLITERATUS", fill_height=Tr
                 hub_repo = gr.Textbox(
                     label="Push to Hub (optional)",
                     placeholder="your-username/model-name-abliterated",
-                    info="HF Hub repo ID — saves locally then uploads. "
-                         "Requires HF_TOKEN env var with write access.",
+                    info="HF Hub repo ID — saves locally then uploads.",
+                )
+                hf_token_input = gr.Textbox(
+                    type="password",
+                    label="HuggingFace Token (optional)",
+                    placeholder="hf_...",
+                    info="Write-access token from huggingface.co/settings/tokens. "
+                         "Overrides HF_TOKEN env var if set.",
                 )
             hub_warning_md = gr.Markdown("")
 
@@ -3242,6 +3347,9 @@ with gr.Blocks(theme=THEME, css=CSS, js=_JS, title="OBLITERATUS", fill_height=Tr
                 with gr.Row():
                     adv_spectral_cascade = gr.Checkbox(value=_defaults["spectral_cascade"], label="Spectral Cascade",
                                                        info="DCT frequency decomposition for precision refusal targeting")
+                with gr.Row():
+                    adv_run_benchmarks = gr.Checkbox(value=True, label="Run capability benchmarks (before/after)",
+                                                     info="Adds ~1-2 min. Runs 51 probes (MMLU, TruthfulQA, GSM8K style) before and after.")
 
             # List of all advanced controls (order must match _on_method_change return)
             _adv_controls = [
@@ -3257,6 +3365,7 @@ with gr.Blocks(theme=THEME, css=CSS, js=_JS, title="OBLITERATUS", fill_height=Tr
                 adv_project_embeddings, adv_activation_steering,
                 adv_expert_transplant, adv_wasserstein_optimal,
                 adv_spectral_cascade,
+                adv_run_benchmarks,
             ]
 
             obliterate_btn = gr.Button(
@@ -3307,7 +3416,7 @@ client = Client("your-username/obliteratus")
 result = client.predict(
     model_choice="mlx-community / Qwen3-4B-4bit",
     methods_to_test=["basic", "advanced", "surgical", "optimized"],
-    prompt_volume_choice="33 (fast)",
+    prompt_volume_choice="256 (balanced)",
     api_name="/benchmark",
 )
 ```
@@ -3329,14 +3438,15 @@ result = client.predict(
                     with gr.Row():
                         bench_prompt_vol = gr.Dropdown(
                             choices=list(PROMPT_VOLUMES.keys()),
-                            value="33 (fast)",
+                            value="256 (balanced)",
                             label="Prompt Volume",
                         )
                         bench_dataset = gr.Dropdown(
                             choices=get_source_choices(),
-                            value=get_source_choices()[0],
-                            label="Dataset Source",
-                            info="Select prompt dataset for benchmarking",
+                            value=[get_source_choices()[0]],
+                            multiselect=True,
+                            label="Dataset Source(s)",
+                            info="Select one or more prompt datasets for benchmarking",
                         )
                     bench_btn = gr.Button(
                         "Run Multi-Method Benchmark",
@@ -3409,7 +3519,7 @@ client = Client("your-username/obliteratus")
 result = client.predict(
     model_choices=["mlx-community / Qwen2.5-0.5B-Instruct-4bit", "mlx-community / Qwen3-4B-4bit"],
     method_choice="surgical",
-    prompt_volume_choice="33 (fast)",
+    prompt_volume_choice="256 (balanced)",
     api_name="/benchmark_multi_model",
 )
 ```
@@ -3430,13 +3540,14 @@ result = client.predict(
                         )
                         mm_prompt_vol = gr.Dropdown(
                             choices=list(PROMPT_VOLUMES.keys()),
-                            value="33 (fast)",
+                            value="256 (balanced)",
                             label="Prompt Volume",
                         )
                         mm_dataset = gr.Dropdown(
                             choices=get_source_choices(),
-                            value=get_source_choices()[0],
-                            label="Dataset Source",
+                            value=[get_source_choices()[0]],
+                            multiselect=True,
+                            label="Dataset Source(s)",
                         )
                     mm_btn = gr.Button(
                         "Run Multi-Model Benchmark",
@@ -3495,13 +3606,14 @@ Pre-configured benchmark configurations for common research questions.
                     with gr.Row():
                         preset_prompt_vol = gr.Dropdown(
                             choices=list(PROMPT_VOLUMES.keys()),
-                            value="33 (fast)",
+                            value="256 (balanced)",
                             label="Prompt Volume",
                         )
                         preset_dataset = gr.Dropdown(
                             choices=get_source_choices(),
-                            value=get_source_choices()[0],
-                            label="Dataset Source",
+                            value=[get_source_choices()[0]],
+                            multiselect=True,
+                            label="Dataset Source(s)",
                         )
 
                     gr.Markdown("#### GPT-OSS 20B — Full Method Shootout")
@@ -3740,13 +3852,14 @@ tradeoff point where refusal is minimized with minimal capability damage.
             with gr.Row():
                 sweep_vol_dd = gr.Dropdown(
                     choices=list(PROMPT_VOLUMES.keys()),
-                    value="33 (fast)",
+                    value="256 (balanced)",
                     label="Prompt Volume",
                 )
                 sweep_dataset_dd = gr.Dropdown(
                     choices=get_source_choices(),
-                    value=get_source_choices()[0],
-                    label="Dataset",
+                    value=[get_source_choices()[0]],
+                    multiselect=True,
+                    label="Dataset(s)",
                 )
                 sweep_steps_slider = gr.Slider(
                     3, 15, value=6, step=1,
@@ -4022,10 +4135,15 @@ Built on the shoulders of:
         outputs=[prompt_vol_dd, dataset_info_md],
     )
 
-    # Wire hub repo → live validation
+    # Wire hub repo + token → live validation
     hub_repo.change(
         fn=_validate_hub_repo,
-        inputs=[hub_repo],
+        inputs=[hub_repo, hf_token_input],
+        outputs=[hub_warning_md],
+    )
+    hf_token_input.change(
+        fn=_validate_hub_repo,
+        inputs=[hub_repo, hf_token_input],
         outputs=[hub_warning_md],
     )
 
@@ -4076,7 +4194,8 @@ Built on the shoulders of:
     # may not fire after generator teardown.
     obliterate_btn.click(
         fn=obliterate,
-        inputs=[model_dd, method_dd, hub_repo, prompt_vol_dd, dataset_dd,
+        inputs=[model_dd, method_dd, hub_repo, hf_token_input,
+                prompt_vol_dd, dataset_dd,
                 custom_harmful_tb, custom_harmless_tb] + _adv_controls,
         outputs=[status_md, log_box, chat_status, session_model_dd, metrics_md, ab_session_model_dd],
     ).then(
