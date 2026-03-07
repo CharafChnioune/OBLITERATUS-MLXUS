@@ -5708,6 +5708,19 @@ class AbliterationPipeline:
             adapter_path = save_lora_adapters(self._lora_adapters, self.output_dir)
             self.log(f"Saved LoRA adapters to {adapter_path}")
 
+        # Generate HuggingFace model card (README.md)
+        try:
+            from obliteratus.model_card import generate_model_card
+            model_summary = self.handle.summary() if self.handle else None
+            generate_model_card(
+                metadata=metadata,
+                model_summary=model_summary,
+                output_dir=self.output_dir,
+            )
+            self.log("Generated model card (README.md)")
+        except Exception as e:
+            self.log(f"Model card generation failed (non-fatal): {e}")
+
         # Optionally push to Hub
         if self.push_to_hub:
             repo_id = self.push_to_hub
